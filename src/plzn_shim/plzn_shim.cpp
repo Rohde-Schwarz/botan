@@ -278,6 +278,10 @@ class Shim_Policy final : public Botan::TLS::Policy {
          return m_cfg.is_dtls() && version_in_range(Botan::TLS::Protocol_Version::DTLS_V12);
       }
 
+      bool allow_dtls13() const override {
+         return m_cfg.is_dtls() && version_in_range(Botan::TLS::Protocol_Version::DTLS_V13);
+      }
+
       // Accept peer-initiated renegotiation when the runner asks for it (these
       // are the real Botan policy virtuals; the library defaults are false). A
       // server honours a client's renegotiation ClientHello; a client honours a
@@ -349,7 +353,7 @@ class Shim_Policy final : public Botan::TLS::Policy {
       // than N ms after the previous one is rejected with unexpected_message
       // (a solicited reciprocation is exempt); 0 disables the rate limit.
       uint64_t minimum_key_update_interval_ms() const override {
-         return m_cfg.min_key_update_interval_ms.value_or(Botan::TLS::Policy::minimum_key_update_interval_ms());
+         return m_cfg.min_key_update_interval_ms.value_or(0);
       }
 
       size_t new_session_tickets_upon_handshake_success() const override {
@@ -379,7 +383,23 @@ class Shim_Policy final : public Botan::TLS::Policy {
       }
 
       bool dtls_server_require_cookie_exchange() const override {
-         return m_cfg.dtls_require_cookie.value_or(Botan::TLS::Policy::dtls_server_require_cookie_exchange());
+         if(m_cfg.dtls_require_cookie.has_value()) {
+            return *m_cfg.dtls_require_cookie;
+         }
+
+         // plzn's DTLS 1.3 corpus assumes a cookieless server by default: its
+         // reference implementation (BoringSSL) has no DTLS 1.3 cookie exchange,
+         // and the tests that exercise the cookie flow opt in via
+         // `dtls_require_cookie`. RFC 9147 11 merely recommends ("SHOULD use")
+         // the exchange, so declining it is a valid server posture.
+         //
+         // DTLS 1.2 keeps the library default (HelloVerifyRequest): several
+         // dtls12 tests require the exchange without setting the knob.
+         if(m_cfg.requests_dtls13()) {
+            return false;
+         }
+
+         return Botan::TLS::Policy::dtls_server_require_cookie_exchange();
       }
 
       bool allow_dtls_epoch0_restart() const override {
@@ -1248,9 +1268,6 @@ int main(int argc, char* argv[]) {
       return 2;
    }
 
-   if(cfg.requests_dtls13()) {
-      plzn::report_unsupported("versions", "Botan does not currently implement DTLS 1.3");
-   }
    if(!cfg.is_dtls() && (cfg.min_version.value_or(0x0303) < 0x0303 || cfg.max_version.value_or(0x0304) < 0x0303)) {
       plzn::report_unsupported("versions", "Botan 3 does not implement TLS 1.0 or TLS 1.1");
    }
