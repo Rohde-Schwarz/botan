@@ -604,9 +604,15 @@ class BOTAN_PUBLIC_API(2, 0) Policy /* NOLINT(*-special-member-functions) */ {
       virtual size_t dtls_maximum_timeout() const;
 
       /**
-      * @return the maximum time in milliseconds allowed for a DTLS 1.3 flight
-      * to make progress before the connection is abandoned, or nullopt to
-      * disable the flight timeout.
+      * @return the maximum time in milliseconds that a DTLS 1.3 interaction
+      * may stall after we sent a flight: unless the peer completes its
+      * response flight or acknowledges the flight that ends the interaction
+      * within this time, the connection is abandoned. nullopt disables the
+      * flight timeout.
+      *
+      * The timeout is armed when a flight is sent and is not reset by progress
+      * afterwards (neither by retransmissions of the flight nor by partial
+      * progress of the peer's next flight): it bounds the whole interaction.
       *
       * In DTLS 1.3, once a peer acknowledges all records of an outstanding
       * flight (explicitly via an ACK record or implicitly by sending part of

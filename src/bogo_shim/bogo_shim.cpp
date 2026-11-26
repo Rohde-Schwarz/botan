@@ -1512,6 +1512,11 @@ class Shim_Policy final : public Botan::TLS::Policy {
          return m_args.get_int_opt_or_else("initial-timeout-duration-ms", 400);
       }
 
+      // BoGo's DTLS-Retransmit tests expect no timer to be armed once a flight
+      // was acknowledged (explicitly or implicitly). They are unaware of (and
+      // would trip over) a blanket flight timeout, so disable ours entirely.
+      std::optional<size_t> dtls_flight_timeout() const override { return std::nullopt; }
+
       bool dtls_server_require_cookie_exchange() const override { return false; }
 
       bool abort_connection_on_undesired_renegotiation() const override {

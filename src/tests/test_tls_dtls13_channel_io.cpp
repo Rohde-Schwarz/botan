@@ -197,6 +197,13 @@ Endpoints make_endpoints(std::shared_ptr<const TLS::Policy> policy, Keys keys = 
 
    auto client = make_endpoint(TLS::Connection_Side::Client, policy, cipher_state(TLS::Connection_Side::Client));
    auto server = make_endpoint(TLS::Connection_Side::Server, policy, cipher_state(TLS::Connection_Side::Server));
+
+   // The tests model a server that already received and completed the peer's
+   // first flight (the ClientHello) and is about to respond or has moved on to
+   // post-handshake interactions. Reporting the completed flight brings the
+   // server's exchange bookkeeping into that state.
+   server.io->notify_received_complete_flight(TLS::Expected_Response::Flight);
+
    return {.policy = std::move(policy), .client = std::move(client), .server = std::move(server)};
 }
 
@@ -243,8 +250,10 @@ TLS::Flight::Message_Info synthetic_message(TLS::Handshake_Type type, TLS::Epoch
    };
 }
 
-void send_flight(const Endpoint& sender, const std::vector<TLS::Flight::Message_Info>& flight) {
-   sender.io->send(std::vector<TLS::Flight::Message>(flight.begin(), flight.end()), TLS::Expected_Response::Flight);
+void send_flight(const Endpoint& sender,
+                 const std::vector<TLS::Flight::Message_Info>& flight,
+                 TLS::Expected_Response expected) {
+   sender.io->send(std::vector<TLS::Flight::Message>(flight.begin(), flight.end()), expected);
 }
 
 /// Wire view of handshake messages as decoded by the peer
@@ -405,7 +414,7 @@ size_t record_overhead(TLS::EpochNumber epoch, const TLS::Policy& policy, const 
 std::vector<Received_Datagram> transmit_server_flight(Test::Result& result,
                                                       const Endpoints& endpoints,
                                                       const std::vector<TLS::Flight::Message_Info>& flight) {
-   send_flight(endpoints.server, flight);
+   send_flight(endpoints.server, flight, TLS::Expected_Response::Flight);
    auto wire = decode_datagrams(result, endpoints.server.callbacks->datagrams(), endpoints.client.cipher_state.get());
 
    const auto& policy = *endpoints.policy;
@@ -534,11 +543,12 @@ class Exchange {
          };
       }
 
-      /// Sends a flight (by default one spanning several datagrams and both epochs)
-      /// and returns what the peer receives
+      /// Sends a flight (by default one spanning several datagrams and both
+      /// epochs) and returns what the peer receives
       std::vector<Received_Datagram> send_server_flight(
-         const std::vector<TLS::Flight::Message_Info>& flight = default_server_flight()) {
-         send_flight(server(), flight);
+         const std::vector<TLS::Flight::Message_Info>& flight = default_server_flight(),
+         TLS::Expected_Response expected = TLS::Expected_Response::Flight) {
+         send_flight(server(), flight, expected);
          return take_server_output();
       }
 
@@ -564,7 +574,9 @@ class Exchange {
       /// The peer sends a handshake message of @p size bytes (by default protected with handshake traffic keys)
       std::vector<std::vector<uint8_t>> client_sends(
          TLS::Handshake_Type type, size_t size, TLS::EpochNumber epoch = TLS::EpochNumber::handshake_traffic()) const {
-         send_flight(client(), {synthetic_message(type, epoch, size)});
+         // The synthetic messages sent here do not solicit a response flight;
+         // the server's reactions are driven by the tests directly.
+         send_flight(client(), {synthetic_message(type, epoch, size)}, TLS::Expected_Response::None);
          return client().callbacks->take_datagrams();
       }
 
@@ -836,10 +848,10 @@ std::vector<Test::Result> send_flights() {
                exchange.send_server_flight();
 
                const auto& delays = exchange.server().callbacks->registered_delays();
-               result.require("a deferred operation was registered", !delays.empty());
-               result.test_u64_eq("retransmission timer is registered with the initial timeout",
-                                  delays.back(),
-                                  Exchange::initial_timeout_ms);
+               result.require("retransmission and flight timers were registered", delays.size() == 2);
+               result.test_is_true(
+                  "retransmission timer is registered with the initial timeout",
+                  std::find(delays.begin(), delays.end(), Exchange::initial_timeout_ms) != delays.end());
             }),
    };
 }
@@ -856,6 +868,7 @@ std::vector<Test::Result> retransmissions_and_acknowledgements() {
          std::vector<Received_Datagram> flight;
          std::vector<Received_Datagram> output;
          bool retransmission_timer_was_running;
+         bool flight_guard_was_armed;
    };
 
    // The server sent a flight and then receives the first fragment of the peer's next flight.
@@ -875,6 +888,7 @@ std::vector<Test::Result> retransmissions_and_acknowledgements() {
          .flight = std::move(flight),
          .output = exchange.take_server_output(),
          .retransmission_timer_was_running = rescheduled_operations > 0,
+         .flight_guard_was_armed = exchange.server().io->next_retransmission_timeout().has_value(),
       };
    };
 
@@ -919,6 +933,14 @@ std::vector<Test::Result> retransmissions_and_acknowledgements() {
                result.test_sz_eq(
                   "retransmission timer is cancelled", exchange.advance_server_clock(initial_timeout_ms), 0);
                result.test_is_true("flight is not re-sent", exchange.take_server_output().empty());
+               result.test_is_true("the flight guard remains armed while waiting for the peer's response flight",
+                                   exchange.server().io->next_retransmission_timeout().has_value());
+
+               // When the awaited flight completes, the interaction is over and the guard is disarmed
+               exchange.deliver_to_server(exchange.client_sends(Finished, 32).front());
+               exchange.server().io->notify_received_complete_flight(TLS::Expected_Response::None);
+               result.test_is_false("the flight guard is cancelled when the interaction succeeded",
+                                    exchange.server().io->next_retransmission_timeout().has_value());
             }),
 
       CHECK("an ACK covering some records leaves the remaining ones to be retransmitted",
@@ -959,40 +981,47 @@ std::vector<Test::Result> retransmissions_and_acknowledgements() {
                const auto response = server_output_after_first_fragment_of_next_flight(result, true);
                result.test_sz_eq("flight is not re-sent", count_records(response.output, Handshake), 0);
                result.test_is_false("retransmission timer is cancelled", response.retransmission_timer_was_running);
+               result.test_is_true("the flight guard stays armed after the implicit acknowledgement",
+                                   response.flight_guard_was_armed);
             }),
 
-      CHECK("a duplicate of a previous message is not an implicit ACK",
-            [](Test::Result& result) {
-               Exchange exchange(result);
-               exchange.commit();
-               exchange.send_server_flight();
+      CHECK(
+         "a duplicate of a previous message is not an implicit ACK",
+         [](Test::Result& result) {
+            Exchange exchange(result);
+            exchange.commit();
+            exchange.send_server_flight();
 
-               // The peer's Finished completes the first flight, ...
-               const auto finished = exchange.client_sends(Finished, 32);
-               result.require("peer sends a single datagram", finished.size() == 1);
-               result.test_sz_eq(
-                  "Finished is delivered", exchange.deliver_to_server(finished.front()).events.size(), 1);
+            // The peer's Finished completes the first flight, ...
+            const auto finished = exchange.client_sends(Finished, 32);
+            result.require("peer sends a single datagram", finished.size() == 1);
+            result.test_sz_eq("Finished is delivered", exchange.deliver_to_server(finished.front()).events.size(), 1);
 
-               // ... the server answers with another flight, ...
-               const auto second_flight =
-                  exchange.send_server_flight({synthetic_message(Finished, TLS::EpochNumber::handshake_traffic(), 32)});
+            // ... which concludes the interaction: the server acknowledges the peer's final flight
+            exchange.server().io->notify_received_complete_flight(TLS::Expected_Response::None);
+            result.test_is_true("the final flight is acknowledged immediately",
+                                count_records(exchange.take_server_output(), ACK) == 1);
 
-               // ... and the peer retransmits its Finished, because it has not heard from the server yet.
-               const auto duplicate = exchange.client_retransmits();
-               result.require("peer retransmits a single datagram", duplicate.size() == 1);
-               const auto duplicate_numbers = record_numbers(exchange.decode_client_datagrams(duplicate));
-               result.test_is_true("duplicate yields no event",
-                                   exchange.deliver_to_server(duplicate.front()).events.empty());
+            // ... the server answers with another flight, ...
+            const auto second_flight = exchange.send_server_flight(
+               {synthetic_message(Finished, TLS::EpochNumber::handshake_traffic(), 32)}, TLS::Expected_Response::None);
 
-               // The duplicate is acknowledged but the second flight remains unacknowledged
-               exchange.advance_server_clock(ack_timeout_ms);
-               result.test_is_true("duplicate is acknowledged",
-                                   contains(acknowledged_by(exchange.take_server_output()), duplicate_numbers.front()));
+            // ... and the peer retransmits its Finished, because it has not heard from the server yet.
+            const auto duplicate = exchange.client_retransmits();
+            result.require("peer retransmits a single datagram", duplicate.size() == 1);
+            const auto duplicate_numbers = record_numbers(exchange.decode_client_datagrams(duplicate));
+            result.test_is_true("duplicate yields no event",
+                                exchange.deliver_to_server(duplicate.front()).events.empty());
 
-               exchange.advance_server_clock(initial_timeout_ms - ack_timeout_ms);
-               result.test_is_true("second flight is re-sent",
-                                   fragments_of(exchange.take_server_output()) == fragments_of(second_flight));
-            }),
+            // The duplicate is acknowledged but the second flight remains unacknowledged
+            exchange.advance_server_clock(ack_timeout_ms);
+            result.test_is_true("duplicate is acknowledged",
+                                contains(acknowledged_by(exchange.take_server_output()), duplicate_numbers.front()));
+
+            exchange.advance_server_clock(initial_timeout_ms - ack_timeout_ms);
+            result.test_is_true("second flight is re-sent",
+                                fragments_of(exchange.take_server_output()) == fragments_of(second_flight));
+         }),
 
       CHECK("a fragment beyond the buffering window is no implicit ACK and not acknowledged",
             [](Test::Result& result) {
@@ -1070,6 +1099,7 @@ std::vector<Test::Result> retransmissions_and_acknowledgements() {
             [](Test::Result& result) {
                Exchange exchange(result);
                exchange.commit();
+               exchange.send_server_flight();
                exchange.deliver_to_server(exchange.client_sends_fragmented_message().front());
 
                // The channel received the final message of the peer's flight and is about to respond
@@ -1078,6 +1108,7 @@ std::vector<Test::Result> retransmissions_and_acknowledgements() {
                exchange.advance_server_clock(ack_timeout_ms);
                result.test_is_true("ACK timer does not emit an ACK", exchange.take_server_output().empty());
 
+               exchange.send_server_flight();
                exchange.server().io->notify_received_complete_flight(TLS::Expected_Response::None);
                result.test_is_true("there is nothing left to acknowledge", exchange.take_server_output().empty());
             }),
@@ -1086,6 +1117,7 @@ std::vector<Test::Result> retransmissions_and_acknowledgements() {
             [](Test::Result& result) {
                Exchange exchange(result);
                exchange.commit();
+               exchange.send_server_flight();
 
                const auto finished = exchange.client_sends(Finished, 32);
                result.require("peer sends a single datagram", finished.size() == 1);
@@ -1106,6 +1138,7 @@ std::vector<Test::Result> retransmissions_and_acknowledgements() {
          [](Test::Result& result) {
             Exchange exchange(result);
             exchange.commit();
+            exchange.send_server_flight();
 
             const auto finished = exchange.client_sends(Finished, 32);
             result.require("peer sends a single datagram", finished.size() == 1);
@@ -1181,6 +1214,7 @@ std::vector<Test::Result> retransmissions_and_acknowledgements() {
 
             Exchange exchange(result);
             exchange.commit();
+            exchange.send_server_flight();
 
             // The peer's Finished is the last message of the handshake, the server acknowledges it
             const auto finished = exchange.client_sends(Finished, 32);
@@ -1295,7 +1329,8 @@ std::vector<Test::Result> key_updates() {
    // The server sends a (post-handshake) message ahead of its KeyUpdate. The
    // message is not part of the KeyUpdate, which allows ACKing one without the other.
    const auto send_other_post_handshake_message = [&](Exchange& exchange) {
-      return exchange.send_server_flight({synthetic_message(NewSessionTicket, old_epoch, 30)});
+      return exchange.send_server_flight({synthetic_message(NewSessionTicket, old_epoch, 30)},
+                                         TLS::Expected_Response::None);
    };
 
    // The server receives a KeyUpdate and the application subsequently sends data
@@ -1343,6 +1378,11 @@ std::vector<Test::Result> key_updates() {
 
                exchange.client_acknowledges(record_numbers(key_update));
 
+               // The KeyUpdate exchange is over: nothing is left to wait for, so
+               // the flight guard is disarmed along with the retransmission timer.
+               result.test_is_false("the flight guard is disarmed when the KeyUpdate is acknowledged",
+                                    exchange.server().io->next_retransmission_timeout().has_value());
+
                result.test_is_true("write epoch is advanced", exchange.server_write_epoch() == new_epoch);
                result.test_is_true("post-handshake messages are allowed again",
                                    exchange.server().io->can_send_post_handshake_messages());
@@ -1382,9 +1422,9 @@ std::vector<Test::Result> key_updates() {
                exchange.server().io->update_traffic_keys(false);
 
                const auto& delays = exchange.server().callbacks->registered_delays();
-               result.require("a deferred operation was registered", !delays.empty());
-               result.test_u64_eq(
-                  "retransmission timer is armed with the initial timeout", delays.back(), initial_timeout_ms);
+               result.require("retransmission and flight timers were registered", delays.size() == 2);
+               result.test_is_true("retransmission timer is armed with the initial timeout",
+                                   std::find(delays.begin(), delays.end(), initial_timeout_ms) != delays.end());
 
                const auto original = exchange.take_server_output();
                exchange.advance_server_clock(initial_timeout_ms - 1);

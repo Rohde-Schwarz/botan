@@ -38,7 +38,11 @@ DTLS_Channel_IO::DTLS_Channel_IO(Connection_Side side,
       Channel_IO(side, TLS_Flavor::DTLS, std::move(policy_ptr), std::move(callbacks)),
       m_record_layer(policy()),
       m_handshake_layer(side),
-      m_retransmission_timer(policy(), shared_callbacks()) {
+      m_retransmission_timer(policy(), shared_callbacks()),
+      // RFC 9147 5.8.1: "DTLS servers start in the WAITING state, but with
+      // empty buffers and no retransmit timer." I.e. the server awaits the
+      // client's first flight while the client does not await anything.
+      m_expected_from_peer(side == Connection_Side::Server ? Expected_Response::Flight : Expected_Response::None) {
    // In DTLS we flush out the payload one datagram at a time. Hence, the output
    // buffer is capped to the application-defined MTU or the maximum record
    // length if the application provides a larger MTU.
@@ -53,7 +57,11 @@ void DTLS_Channel_IO::send_data(Record_Type record_type, std::span<const uint8_t
    m_outgoing_datagram.clear();
 }
 
-void DTLS_Channel_IO::send_flight(std::vector<Flight::Message> flight, Expected_Response) {
+void DTLS_Channel_IO::send_flight(std::vector<Flight::Message> flight, Expected_Response expected) {
+   // We must not start a new interaction while we are still waiting for the
+   // peer's response flight to a previous one (RFC 9147 5.8.4 allows
+   // concurrency for some message categories, but we do not implement it).
+   BOTAN_STATE_CHECK(m_expected_from_peer == Expected_Response::None);
    BOTAN_STATE_CHECK(m_outgoing_datagram.empty());
 
    // RFC 9147 Section 4.3
@@ -151,6 +159,12 @@ void DTLS_Channel_IO::send_flight(std::vector<Flight::Message> flight, Expected_
 
    flush_datagram();
 
+   if(expected == Expected_Response::Flight) {
+      // The peer is expected to respond with a flight of its own. Until that
+      // flight completes, an ACK for this flight cannot end the interaction.
+      m_expected_from_peer = Expected_Response::Flight;
+   }
+
    // TODO: Consider omitting the retransmission timer for the HelloRetryRequest
    //       flight, as suggested by RFC 9147 Section 3.1
    //
@@ -212,6 +226,9 @@ bool DTLS_Channel_IO::can_send_post_handshake_messages() const {
 
 void DTLS_Channel_IO::send_key_update(const Key_Update& msg) {
    BOTAN_STATE_CHECK(!has_unacknowledged_key_update());
+   // A KeyUpdate must not be sent while an interaction is still open that
+   // awaits a response flight from the peer (i.e. outside the handshake).
+   BOTAN_STATE_CHECK(m_expected_from_peer == Expected_Response::None);
    BOTAN_STATE_CHECK(m_outgoing_datagram.empty());
 
    const auto serialized_key_update = Handshake_Layer::serialize(msg);
@@ -266,10 +283,16 @@ void DTLS_Channel_IO::notify_protocol_version_committed_and_flight_superseded() 
 }
 
 void DTLS_Channel_IO::notify_received_complete_flight(Expected_Response expected_by_peer) {
+   // We are notified only about the completion of a flight that we were
+   // waiting for. Anything else would indicate a bug in the handshake state
+   // machine.
+   BOTAN_STATE_CHECK(m_expected_from_peer == Expected_Response::Flight);
+   m_expected_from_peer = Expected_Response::None;
+
    if(expected_by_peer == Expected_Response::Flight) {
-      // We have everything we needed, no reason to do any ACKing anymore
+      // We have everything we needed, no reason to do any ACKing anymore: our
+      // response flight will implicitly acknowledge the peer's flight.
       record_layer().clear_outstanding_acknowledgements();
-      m_retransmission_timer.cancel();
    } else {
       // RFC 9147 5.7
       //     When a handshake flight is sent without any expected response, as
@@ -281,6 +304,11 @@ void DTLS_Channel_IO::notify_received_complete_flight(Expected_Response expected
       send_acknowledgements();
       m_ack_timer.cancel();
    }
+
+   // The interaction's open flight was received. Whatever follows — our
+   // response flight, or closing the connection — re-arms or disarms the
+   // timers as appropriate.
+   m_retransmission_timer.cancel();
 }
 
 void DTLS_Channel_IO::notify_closed_for_writing() {
@@ -310,8 +338,16 @@ void DTLS_Channel_IO::maybe_clear_retransmission_buffer() {
    if(m_dtls_version_committed) {
       record_layer().clear_resend_buffer();
 
-      // Nothing left to retransmit, cancel the timer
-      m_retransmission_timer.cancel();
+      // RFC 9147 7.
+      //    [...] receiving a message from a handshake flight implicitly
+      //    acknowledges all messages from the previous flight(s).
+      //
+      // The peer's progress implicitly acknowledged our flight, so we stop
+      // retransmitting. But unless the peer's flight is complete (in which
+      // case notify_received_complete_flight() ends the interaction), we are
+      // still waiting for the peer to finish what it started. The blanket
+      // flight timeout keeps guarding against a peer that stalls midway.
+      m_retransmission_timer.stop_retransmissions();
    }
 }
 
@@ -507,8 +543,21 @@ void DTLS_Channel_IO::process(const ACK_Record& ack_record) {
    }
 
    if(record_layer().handle_acknowledgements(acks)) {
-      // Nothing left to retransmit, cancel the timer
-      m_retransmission_timer.cancel();
+      // RFC 9147 5.8.1
+      //    Upon receiving an ACK for a complete flight, the implementation
+      //    cancels all retransmissions and either remains in WAITING, or, if
+      //    the ACK was for the final flight, transitions to FINISHED.
+      //
+      // If we are still waiting for a flight from the peer, we merely stop the
+      // retransmissions and keep the blanket flight timeout armed: it guards
+      // against a peer that acknowledged our flight but then stalls before
+      // completing its own. Otherwise the ACK ends the interaction and there
+      // is nothing left to wait for.
+      if(m_expected_from_peer == Expected_Response::Flight) {
+         m_retransmission_timer.stop_retransmissions();
+      } else {
+         m_retransmission_timer.cancel();
+      }
    }
 
    const auto locked_cs = cipher_state();

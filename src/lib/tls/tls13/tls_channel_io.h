@@ -183,9 +183,10 @@ class BOTAN_TEST_API Channel_IO {
        * DTLS only: if a flight is not acknowledged within the timeout, it must
        * be retransmitted. If no timeout is armed, this returns std::nullopt.
        *
-       * Note that this also reports the timeout for the next ACK timer, if any.
-       * However, it does not report internal housekeeping timers (e.g. for
-       * deferred epoch pruning).
+       * Note that this also reports the timeout for the next ACK timer, if any,
+       * as well as the deadline of the blanket flight timeout, which may remain
+       * armed after retransmissions have stopped. It does not report internal
+       * housekeeping timers (e.g. for deferred epoch pruning).
        */
       virtual std::optional<std::chrono::milliseconds> next_retransmission_timeout() const = 0;
 

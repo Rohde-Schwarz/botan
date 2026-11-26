@@ -77,6 +77,23 @@ class DTLS_Channel_IO final : public Channel_IO,
       SingleshotTimer m_ack_timer;
       RetransmissionTimer m_retransmission_timer;
 
+      /**
+       * The response that the peer still owes us for the currently open
+       * interaction (a handshake or a post-handshake message exchange): either
+       * a further flight of handshake messages or nothing (in which case DTLS
+       * peers acknowledge the interaction's final flight explicitly, see
+       * RFC 9147 5.7).
+       *
+       * A server starts out expecting the client's first flight. The
+       * expectation is set when sending a flight that expects a response
+       * flight and cleared when the awaited flight completes (RFC 9147
+       * 5.8.1). It decides whether
+       * an ACK for a complete flight ends the interaction ("final ACK") or
+       * merely stops the retransmissions while we keep waiting for the peer's
+       * progress.
+       */
+      Expected_Response m_expected_from_peer;
+
       std::weak_ptr<Channel_Impl_13> m_channel;
       std::optional<RecordNumber> m_pending_key_update_record;
 

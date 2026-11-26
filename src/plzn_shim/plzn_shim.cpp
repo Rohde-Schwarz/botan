@@ -352,9 +352,7 @@ class Shim_Policy final : public Botan::TLS::Policy {
       // `uut { min_key_update_interval_ms: N }`: a peer KeyUpdate arriving sooner
       // than N ms after the previous one is rejected with unexpected_message
       // (a solicited reciprocation is exempt); 0 disables the rate limit.
-      uint64_t minimum_key_update_interval_ms() const override {
-         return m_cfg.min_key_update_interval_ms.value_or(0);
-      }
+      uint64_t minimum_key_update_interval_ms() const override { return m_cfg.min_key_update_interval_ms.value_or(0); }
 
       size_t new_session_tickets_upon_handshake_success() const override {
          return m_cfg.session_tickets.value_or(Botan::TLS::Policy::new_session_tickets_upon_handshake_success());
@@ -366,6 +364,18 @@ class Shim_Policy final : public Botan::TLS::Policy {
 
       size_t dtls_maximum_timeout() const override {
          return m_cfg.dtls_max_timeout_ms.value_or(Botan::TLS::Policy::dtls_maximum_timeout());
+      }
+
+      // The blanket flight timeout is opt-in for plzn: the retransmission and
+      // ACK tests expect that no timer is armed once a flight was
+      // acknowledged, which the default (derived) flight timeout would
+      // violate. Cases that want the guard set dtls_flight_timeout_ms
+      // explicitly; a value of 0 arms a guard that fires immediately.
+      std::optional<size_t> dtls_flight_timeout() const override {
+         if(m_cfg.dtls_flight_timeout_ms.has_value()) {
+            return static_cast<size_t>(*m_cfg.dtls_flight_timeout_ms);
+         }
+         return std::nullopt;
       }
 
       std::optional<size_t> dtls_maximum_retransmissions() const override {
