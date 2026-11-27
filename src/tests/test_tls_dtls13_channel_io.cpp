@@ -864,6 +864,15 @@ std::vector<Test::Result> retransmissions_and_acknowledgements() {
    constexpr size_t initial_timeout_ms = Exchange::initial_timeout_ms;
    constexpr size_t ack_timeout_ms = Exchange::ack_timeout_ms;
 
+   // The IO reports the next timeout as optional<milliseconds>, while the test
+   // predicates for optionals compare optional<uint64_t>.
+   const auto next_timeout = [](const Endpoint& endpoint) -> std::optional<uint64_t> {
+      if(const auto timeout = endpoint.io->next_retransmission_timeout()) {
+         return timeout->count();
+      }
+      return std::nullopt;
+   };
+
    struct Server_Response {
          std::vector<Received_Datagram> flight;
          std::vector<Received_Datagram> output;
@@ -1079,13 +1088,25 @@ std::vector<Test::Result> retransmissions_and_acknowledgements() {
                result.test_is_true("no ACK is sent", exchange.take_server_output().empty());
             }),
 
-      CHECK("sending a flight cancels the ACK timer",
-            [](Test::Result& result) {
+      CHECK("responding to a completed flight cancels the ACK timer",
+            [&](Test::Result& result) {
                Exchange exchange(result);
                exchange.commit();
-               exchange.deliver_to_server(exchange.client_sends_fragmented_message().front());
+               exchange.send_server_flight();
 
+               const auto finished = exchange.client_sends(Finished, 32);
+               result.require("peer sends a single datagram", finished.size() == 1);
+               result.test_sz_eq(
+                  "Finished is delivered", exchange.deliver_to_server(finished.front()).events.size(), 1);
+
+               // The peer's flight is complete and the server responds with a
+               // flight of its own, implicitly acknowledging the peer's flight.
+               exchange.server().io->notify_received_complete_flight(TLS::Expected_Response::Flight);
                const auto flight = exchange.send_server_flight();
+
+               result.test_opt_u64_eq("the response flight armed the retransmission timer, not the ACK timer",
+                                      next_timeout(exchange.server()),
+                                      initial_timeout_ms);
 
                exchange.advance_server_clock(ack_timeout_ms);
                result.test_is_true("no ACK is sent", exchange.take_server_output().empty());
@@ -1096,7 +1117,7 @@ std::vector<Test::Result> retransmissions_and_acknowledgements() {
             }),
 
       CHECK("a complete flight makes pending ACKs obsolete",
-            [](Test::Result& result) {
+            [&](Test::Result& result) {
                Exchange exchange(result);
                exchange.commit();
                exchange.send_server_flight();
@@ -1104,6 +1125,11 @@ std::vector<Test::Result> retransmissions_and_acknowledgements() {
 
                // The channel received the final message of the peer's flight and is about to respond
                exchange.server().io->notify_received_complete_flight(TLS::Expected_Response::Flight);
+
+               // The implicit ACK by our response flight will conclude the
+               // interaction, so the ACK timer is cancelled. The retransmission
+               // timer was already stopped when the peer's flight progressed.
+               result.test_opt_is_null("no timer remains armed", next_timeout(exchange.server()));
 
                exchange.advance_server_clock(ack_timeout_ms);
                result.test_is_true("ACK timer does not emit an ACK", exchange.take_server_output().empty());
@@ -1493,6 +1519,25 @@ std::vector<Test::Result> key_updates() {
                result.test_sz_eq("one ACK record is sent", count_records(output, ACK), 1);
                result.test_is_true("ACK lists the KeyUpdate record",
                                    acknowledged_by(output) == std::vector{key_update_record});
+            }),
+
+      CHECK("a post-handshake flight does not drop the ACK for the peer's KeyUpdate",
+            [=](Test::Result& result) {
+               Exchange exchange(result, Keys::ApplicationTraffic);
+               exchange.commit();
+
+               const auto key_update_record = exchange.server_receives_key_update(false);
+
+               // The server sends a post-handshake message of its own while the
+               // ACK for the peer's KeyUpdate is still pending.
+               exchange.send_server_flight({synthetic_message(NewSessionTicket, old_epoch, 30)},
+                                           TLS::Expected_Response::None);
+
+               exchange.advance_server_clock(ack_timeout_ms);
+               const auto output = exchange.take_server_output();
+               result.test_sz_eq("one ACK record is sent", count_records(output, ACK), 1);
+               result.test_is_true("ACK lists the peer's KeyUpdate record",
+                                   contains(acknowledged_by(output), key_update_record));
             }),
 
       CHECK("a received KeyUpdate is not reciprocated unless requested",

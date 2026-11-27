@@ -173,7 +173,6 @@ void DTLS_Channel_IO::send_flight(std::vector<Flight::Message> flight, Expected_
    //    (other than HelloRetryRequest) [...]. Not applying retransmissions to
    //    the HelloRetryRequest avoids the need to create state on the server.
    arm_retransmission_and_flight_timers();
-   m_ack_timer.cancel();
 }
 
 void DTLS_Channel_IO::handle_key_update(const Key_Update& key_update) {
@@ -299,16 +298,15 @@ void DTLS_Channel_IO::notify_received_complete_flight(Expected_Response expected
       //     is the case with the client's final flight [...], the flight must
       //     be acknowledged with an ACK message.
       //
-      // The final flight must always be acknowledged. We do that instantly, and
-      // cancel the opportunistic timer so that the ACK isn't emitted twice.
+      // The final flight must always be acknowledged. We do that instantly.
       send_acknowledgements();
-      m_ack_timer.cancel();
    }
 
    // The interaction's open flight was received. Whatever follows — our
    // response flight, or closing the connection — re-arms or disarms the
    // timers as appropriate.
    m_retransmission_timer.cancel();
+   m_ack_timer.cancel();
 }
 
 void DTLS_Channel_IO::notify_closed_for_writing() {
@@ -503,10 +501,10 @@ void DTLS_Channel_IO::process(const Handshake_Record& record) {
       //      receive the rest of the flight [...]. One approach is to set a
       //      timer [...] and then send an ACK when that timer expires.
       //
-      // This opportunistically sets such a timer which gets cancelled when we
-      // successfully generate our next handshake flight in response to the
-      // incoming data. If we fail to generate such a flight, the timer will
-      // eventually emit ACKs to the peer.
+      // This opportunistically sets such a timer which is cancelled once the
+      // peer's flight completes: our response flight implicitly acknowledges
+      // it, or we acknowledge it explicitly right away. Otherwise, the timer
+      // will eventually emit ACKs to the peer.
       if(m_dtls_version_committed && !m_ack_timer.armed()) {
          const auto ack_time = std::chrono::milliseconds(policy().dtls_initial_timeout() / 4);
          m_ack_timer = SingleshotTimer::start(shared_callbacks(), ack_time, [weak = weak_from_this()] {
