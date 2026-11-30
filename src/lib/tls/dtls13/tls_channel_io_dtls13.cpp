@@ -513,6 +513,29 @@ void DTLS_Channel_IO::process(const Handshake_Record& record) {
             }
          });
       }
+
+      // RFC 9147 5.8.1
+      //    [When] the implementation reads a retransmitted flight from the peer
+      //    when none of the messages that it sent in response to that flight
+      //    have been acknowledged: the implementation [...] retransmits the
+      //    flight [and] adjusts and re-arms the retransmit timer. The rationale
+      //    here is that the receipt of a duplicate message is the likely result
+      //    of timer expiry on the peer and therefore suggests that part of one's
+      //    previous flight was lost.
+      //
+      // We currently do not implement this retransmission trigger. Instead, re-
+      // transmissions are solely driven by the retransmission timer that is
+      // armed when we emit a flight for the first time.
+      //
+      // This trigger would be particularly useful when we want to refrain from
+      // retransmitting HelloRetryRequests as mandated by RFC 9147 Section 3.1.
+      // Then, we would retransmit the HRR only on re-receipt of the peer's
+      // initial ClientHello.
+      //
+      // TODO: Retransmit un-acknowledged flights on re-receipt of a flight from
+      //       the peer, and stop arming the retransmission timer for HRR.
+      //
+      // Note: This mirrors the behavior of BoringSSL (crbug.com/383016430).
    }
 }
 
@@ -584,7 +607,7 @@ void DTLS_Channel_IO::process(const ACK_Record& ack_record) {
    //       the peer. For now, we just wait until `maybe_retransmit` is called.
    //
    // Not sending retransmissions immediately mirrors the current behavior
-   // of BoringSSL and is expected by BoGo tests.
+   // of BoringSSL and is expected by BoGo tests (crbug.com/383016430).
 }
 
 void DTLS_Channel_IO::validate(const TransparentRecord& record) {
