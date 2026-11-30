@@ -281,8 +281,9 @@ Record_Layer::ReadResult DTLS_Record_Layer::next_record(Cipher_State* cipher_sta
          //    fail authentication exceeds a limit that is specific to the AEAD
          //    in use, an implementation SHOULD immediately close the connection.
          //
-         // We only check the deprotection failure limit if the previous record
-         // actually failed deprotection.
+         // The deprotection failure counter only grows on deprotection
+         // failures. Hence, this check is a no-op for records discarded for
+         // other reasons (e.g. replays).
          if(cs != nullptr && cs->current_read_epoch_deprotection_failures() > m_deprotection_failure_limit) {
             throw TLS_Exception(Alert::BadRecordMac, "Too many deprotection failures in current read epoch");
          }

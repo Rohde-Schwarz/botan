@@ -221,8 +221,9 @@ additional information about the connection.
      retransmissions of handshake messages that are considered lost in transit.
 
      If this is not used, the application must call ``Channel::timeout_check()``
-     independently and regularly whenever a DTLS handshake is in progress. In
-     contrast, if it is implemented by the application, make sure to never call
+     independently and regularly whenever a DTLS 1.2 handshake is in progress.
+     DTLS 1.3 cannot work without this callback. In contrast, if it is
+     implemented by the application, make sure to never call
      ``Channel::timeout_check()`` directly.
 
      The TLS implementation is not re-entrant. The ``op`` must be invoked in a
@@ -231,7 +232,9 @@ additional information about the connection.
 
      Invoking ``op`` might throw an exception. Typically this indicates that the
      maximum number of retransmission attempts has been reached (see also
-     ``Policy::dtls_maximum_retransmissions()``) and the association is being
+     ``Policy::dtls_maximum_retransmissions()``), or that the interaction did
+     not make progress within the flight timeout (see also
+     ``Policy::dtls_flight_timeout()``), and the association is being
      abandoned.
 
      During an invocation of ``op`` the DTLS implementation might call
@@ -313,13 +316,15 @@ available:
       Returns the remaining time until a call to ``timeout_check`` might
       retransmit DTLS handshake data. A zero duration means that a
       retransmission is due. If ``std::nullopt`` is returned, no timeout check
-      is currently needed.
+      is currently needed. For DTLS 1.3, this reports the deadlines of the
+      internal timers (retransmissions, ACK, flight timeout).
 
      .. note::
 
         This method is deprecated and will be removed in Botan 4.
-        For DTLS 1.3 this will always return std::nullopt because a call to
-        ``timeout_check`` won't work for it anyway.
+        DTLS 1.3 handles its timers exclusively via
+        ``Callbacks::tls_register_deferred_operation``; calling
+        ``timeout_check`` on a DTLS 1.3 channel will throw.
 
    .. cpp:function:: bool is_closed()
 
@@ -340,7 +345,7 @@ available:
 
    .. cpp:function:: bool timeout_check()
 
-      This function does nothing unless the channel represents a DTLS
+      This function does nothing unless the channel represents a DTLS 1.2
       connection with a handshake in progress. Returns true if a timeout
       condition occurred and handshake packets were retransmitted.
 
@@ -959,7 +964,7 @@ policy settings from a file.
      Return true if this version of the protocol is one that we are
      willing to negotiate.
 
-     Default: Accepts TLS v1.3 and DTLS v1.2/DTLS v1.3 (experimental), and
+     Default: Accepts TLS v1.2/v1.3 and DTLS v1.2/DTLS v1.3 (experimental), and
      rejects all older versions.
 
  .. cpp:function:: bool server_uses_own_ciphersuite_preferences() const

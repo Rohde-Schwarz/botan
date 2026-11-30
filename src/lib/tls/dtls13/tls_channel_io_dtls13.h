@@ -24,9 +24,6 @@ class Channel_Impl_13;
 
 class DTLS_Channel_IO final : public Channel_IO,
                               public std::enable_shared_from_this<DTLS_Channel_IO> {
-   private:
-      class TimerToken;
-
    public:
       DTLS_Channel_IO(Connection_Side side,
                       std::shared_ptr<const Policy> policy_ptr,

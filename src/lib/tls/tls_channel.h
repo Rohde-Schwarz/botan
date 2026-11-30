@@ -130,9 +130,10 @@ class BOTAN_PUBLIC_API(2, 0) Channel {
       *
       * If you're still using the deprecated timeout_check() function and this
       * returns a non-empty value, you should call timeout_check() after the
-      * specified duration has elapsed. If you are already using the new
-      * TLS::Callbacks::tls_register_deferred_operation() mechanism, this
-      * function still reports the correct times but is purely informational.
+      * specified duration has elapsed. Note that this works for DTLS 1.2 only;
+      * DTLS 1.3 requires the TLS::Callbacks::tls_register_deferred_operation()
+      * mechanism. If you are already using it, this function still reports the
+      * correct times but is purely informational.
       *
       * @return the remaining time until the next timer expiry or std::nullopt
       *         if no timer is currently armed

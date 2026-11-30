@@ -245,7 +245,8 @@ class BOTAN_TEST_API Channel_IO {
       virtual void send_flight(std::vector<Flight::Message> flight, Expected_Response expected) = 0;
 
       /// Marshalls and sends the given KeyUpdate message, then advances the
-      /// write epoch.
+      /// write epoch. Note that DTLS 1.3 defers advancing the write epoch
+      /// until the KeyUpdate is acknowledged (RFC 9147 8).
       virtual void send_key_update(const Key_Update& msg) = 0;
 
       virtual Record_Layer& record_layer() = 0;

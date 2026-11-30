@@ -16,22 +16,6 @@
 
 namespace Botan::TLS {
 
-/**
- * Token owned by a DTLS_Channel_IO object as a shared_ptr
- * and passed to deferred operations as a weak_ptr.
- * This ensures that the DTLS_Channel_IO object is still alive
- * if the token is still present.
- */
-class DTLS_Channel_IO::TimerToken {
-   public:
-      explicit TimerToken(DTLS_Channel_IO& channel_io) : m_channel_io(channel_io) {}
-
-      DTLS_Channel_IO& channel_io() { return m_channel_io; }
-
-   private:
-      DTLS_Channel_IO& m_channel_io;
-};
-
 DTLS_Channel_IO::DTLS_Channel_IO(Connection_Side side,
                                  std::shared_ptr<const Policy> policy_ptr,
                                  std::shared_ptr<Callbacks> callbacks) :
@@ -608,7 +592,8 @@ void DTLS_Channel_IO::process(const ACK_Record& ack_record) {
    //
    // TODO: In the future we might want to use this cipher_state to trigger
    //       an immediate retransmission after receiving a partial ACK from
-   //       the peer. For now, we just wait until `maybe_retransmit` is called.
+   //       the peer. For now, we just wait for the retransmission timer
+   //       (`retransmit()`) to fire.
    //
    // Not sending retransmissions immediately mirrors the current behavior
    // of BoringSSL and is expected by BoGo tests (crbug.com/383016430).
