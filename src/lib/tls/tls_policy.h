@@ -622,12 +622,32 @@ class BOTAN_PUBLIC_API(2, 0) Policy /* NOLINT(*-special-member-functions) */ {
       *
       * By default, this returns the total duration of the retransmission
       * schedule implied by dtls_initial_timeout(), dtls_maximum_timeout(), and
-      * dtls_maximum_retransmissions(), or nullopt if
-      * dtls_maximum_retransmissions() returns nullopt.
+      * dtls_maximum_retransmissions(), plus one more retransmission interval
+      * as a margin. Returns nullopt if dtls_maximum_retransmissions() returns
+      * nullopt or dtls_initial_timeout() is zero.
       *
       * @note Only applies for DTLS 1.3 associations.
       */
       virtual std::optional<size_t> dtls_flight_timeout() const;
+
+      /**
+      * DTLS 1.3 defines a record acknowledgement mechanism to allow the peer to
+      * acknowledge incoming handshake message fragments. In order to coalesce
+      * multiple incoming handshake records into a single acknowledgement, they
+      * are sent with a delay started on the first incoming record. If the
+      * peer's entire flight is received before the delay expires, no
+      * acknowledgement is sent and our response flight implicitly acknowledges
+      * the peer's flight.
+      *
+      * Default: 25% of dtls_initial_timeout (see RFC 9147 Section 7.1) or 25ms
+      *          as a lower bound.
+      *
+      * @note Only applies for DTLS 1.3 associations.
+      *
+      * @return the delay in milliseconds from the first received handshake
+      *         record until emitting an acknowledgement record.
+      */
+      virtual size_t dtls_acknowledgement_delay() const;
 
       /**
       * @return the maximum number of times a DTLS handshake flight will be
@@ -1018,6 +1038,8 @@ class BOTAN_PUBLIC_API(2, 0) Text_Policy : public Policy {
       size_t dtls_maximum_timeout() const override;
 
       std::optional<size_t> dtls_flight_timeout() const override;
+
+      size_t dtls_acknowledgement_delay() const override;
 
       std::optional<size_t> dtls_maximum_hello_verify_requests() const override;
 

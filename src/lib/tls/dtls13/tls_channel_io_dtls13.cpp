@@ -506,8 +506,8 @@ void DTLS_Channel_IO::process(const Handshake_Record& record) {
       // it, or we acknowledge it explicitly right away. Otherwise, the timer
       // will eventually emit ACKs to the peer.
       if(m_dtls_version_committed && !m_ack_timer.armed()) {
-         const auto ack_time = std::chrono::milliseconds(policy().dtls_initial_timeout() / 4);
-         m_ack_timer = SingleshotTimer::start(shared_callbacks(), ack_time, [weak = weak_from_this()] {
+         const auto ack_delay = std::chrono::milliseconds(policy().dtls_acknowledgement_delay());
+         m_ack_timer = SingleshotTimer::start(shared_callbacks(), ack_delay, [weak = weak_from_this()] {
             if(auto self = weak.lock()) {
                self->send_acknowledgements();
             }

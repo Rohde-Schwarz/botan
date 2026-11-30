@@ -15,6 +15,7 @@
 #include <botan/tls_ciphersuite.h>
 #include <botan/tls_exceptn.h>
 #include <botan/tls_signature_scheme.h>
+#include <botan/internal/int_utils.h>
 #include <botan/internal/stl_util.h>
 #include <algorithm>
 #include <limits>
@@ -541,37 +542,52 @@ std::optional<size_t> Policy::dtls_flight_timeout() const {
       return std::nullopt;
    }
 
-   const size_t max_timeout = dtls_maximum_timeout();
+   // The DTLS retransmission timer waits once after the initial flight and once
+   // after each retransmission. The wait starts at dtls_initial_timeout() and
+   // doubles with every retransmission until it reaches dtls_maximum_timeout().
    size_t timeout = dtls_initial_timeout();
-   size_t total = 0;
-   size_t remaining = *max_retransmissions;
 
-   // Upper bound of the retransmission schedule: RetransmissionTimer waits
-   // (max_retransmissions + 1) intervals, doubling timeout up to max_timeout
-   // after each retransmission.
-   while(true) {
-      if(total > std::numeric_limits<size_t>::max() - timeout) {
-         return std::numeric_limits<size_t>::max();
-      }
-      total += timeout;
-
-      if(remaining == 0 || timeout == 0) {
-         break;
-      }
-
-      if(timeout == max_timeout) {
-         if(max_timeout > 0 && remaining > (std::numeric_limits<size_t>::max() - total) / max_timeout) {
-            return std::numeric_limits<size_t>::max();
-         }
-         total += remaining * max_timeout;
-         break;
-      }
-
-      --remaining;
-      timeout = (timeout > max_timeout / 2) ? max_timeout : 2 * timeout;
+   // Technically, a user could configure a 0ms initial timer, which renders the
+   // calculations below meaningless. We disable the flight timer in this case.
+   if(timeout == 0) {
+      return std::nullopt;
    }
 
-   return total;
+   const size_t max_timeout = dtls_maximum_timeout();
+
+   const auto saturating_add = [](size_t a, size_t b) {
+      return checked_add(a, b).value_or(std::numeric_limits<size_t>::max());
+   };
+
+   const auto next_timeout = [&](size_t current_timeout) {
+      return (current_timeout > max_timeout / 2) ? max_timeout : 2 * current_timeout;
+   };
+
+   size_t total = timeout;
+   size_t retransmissions = 0;
+
+   // Exponential backoff until the timeout hits the cap
+   while(retransmissions < *max_retransmissions && timeout < max_timeout) {
+      timeout = next_timeout(timeout);
+      total = saturating_add(total, timeout);
+      ++retransmissions;
+   }
+
+   // All remaining retransmissions wait for the capped timeout
+   const size_t remaining = *max_retransmissions - retransmissions;
+   const size_t tail = checked_mul(remaining, max_timeout).value_or(std::numeric_limits<size_t>::max());
+   total = saturating_add(total, tail);
+
+   // The retransmission timer re-arms itself relative to when each expiry was
+   // actually handled, so scheduling latency accumulates over the schedule and
+   // it ends later than the sum above. Add one more interval as a margin, so
+   // that the retransmission timer reliably expires before the flight timer.
+   const size_t margin = next_timeout(timeout);
+   return saturating_add(total, margin);
+}
+
+size_t Policy::dtls_acknowledgement_delay() const {
+   return std::max<size_t>(dtls_initial_timeout() / 4, 25);
 }
 
 // Generous next to the one or two a legitimate cookie-secret rotation can

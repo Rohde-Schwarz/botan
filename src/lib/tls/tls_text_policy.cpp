@@ -227,6 +227,10 @@ std::optional<size_t> Text_Policy::dtls_flight_timeout() const {
    return to_u32bit(v);
 }
 
+size_t Text_Policy::dtls_acknowledgement_delay() const {
+   return get_len("dtls_acknowledgement_delay", Policy::dtls_acknowledgement_delay());
+}
+
 std::optional<size_t> Text_Policy::dtls_maximum_hello_verify_requests() const {
    const std::string v = get_str("dtls_maximum_hello_verify_requests");
 
