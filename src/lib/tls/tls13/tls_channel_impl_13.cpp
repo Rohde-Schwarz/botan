@@ -251,6 +251,9 @@ bool Channel_Impl_13::timeout_check() {
       return false;
    }
 
+   // timeout_check() is deprecated and will be removed with Botan4. Users of
+   // DTLS 1.2 that now enabled DTLS 1.3 will need to migrate their code to use
+   // TLS::Callbacks::tls_register_deferred_operation() before Botan4.
    throw Not_Implemented(
       "timeout_check() is not implemented for DTLS 1.3, please implement "
       "TLS::Callbacks::tls_register_deferred_operation() instead");
