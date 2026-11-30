@@ -325,6 +325,21 @@ RecordNumber DTLS_Record_Layer::prepare_record(Record_Type type,
                                                std::optional<EpochNumber> epoch) {
    auto* cs = as_dtls_cipher_state(cipher_state);
 
+   const bool protect = protection_desired(cs, epoch);
+
+   // RFC 8449 4.
+   //    When the "record_size_limit" extension is negotiated, an endpoint
+   //    MUST NOT generate a protected record with plaintext that is larger
+   //    than the RecordSizeLimit value it receives from its peer.
+   //    Unprotected messages are not subject to this limit.
+   //
+   // The record size limit covers the complete TLSInnerPlaintext, i.e. the
+   // payload plus the inner content type byte (and any padding).
+   if(protect) {
+      BOTAN_ARG_CHECK(payload.size() + content_type_tag_length <= outgoing_record_size_limit(),
+                      "Record payload exceeds the negotiated record size limit");
+   }
+
    // RFC 8446 5.1
    //    The length MUST NOT exceed 2^14 bytes.
    //
@@ -333,8 +348,6 @@ RecordNumber DTLS_Record_Layer::prepare_record(Record_Type type,
    // user from sending larger records than their configuration allows.
    BOTAN_ASSERT_NOMSG(payload.size() <= MAX_PLAINTEXT_SIZE);
    BOTAN_ASSERT_NOMSG(type != Record_Type::ChangeCipherSpec);
-
-   const bool protect = protection_desired(cs, epoch);
 
    // RFC 9846 5.1
    //    Application Data messages are always protected.
@@ -379,6 +392,8 @@ RecordNumber DTLS_Record_Layer::prepare_record(Record_Type type,
    } else {
       BOTAN_DEBUG_ASSERT(!epoch.has_value() || epoch->is_protected());
 
+      // The payload's fitness for the negotiated record size limit was checked
+      // at the top of this function.
       const size_t pt_size_with_type_tag = payload.size() + content_type_tag_length;
       const size_t max_record_size = outgoing_record_size_limit();
 
@@ -453,7 +468,22 @@ uint16_t DTLS_Record_Layer::record_payload_size_limit(const Policy& policy,
    // Cap the record payload at the specified hard limit if the user-provided MTU
    // is exorbitantly large.
    BOTAN_ARG_CHECK(mtu > overhead, "MTU must be larger than the record overhead");
-   return static_cast<uint16_t>(std::min<size_t>(MAX_PLAINTEXT_SIZE, mtu - overhead));
+
+   // RFC 8449 4.
+   //    When the "record_size_limit" extension is negotiated, an endpoint
+   //    MUST NOT generate a protected record with plaintext that is larger
+   //    than the RecordSizeLimit value it receives from its peer.
+   //    Unprotected messages are not subject to this limit.
+   //
+   // Note that the record size limit applies to the complete TLSInnerPlaintext,
+   // i.e. including the inner content type byte (and any padding). Hence, the
+   // payload capacity of a protected record is one byte below the negotiated
+   // limit. Unprotected records are limited by the protocol's maximum plaintext
+   // size alone.
+   const size_t negotiated_size_limit =
+      protection_desired(cs, epoch) ? outgoing_record_size_limit() - content_type_tag_length : MAX_PLAINTEXT_SIZE;
+
+   return static_cast<uint16_t>(std::min<size_t>({MAX_PLAINTEXT_SIZE, negotiated_size_limit, mtu - overhead}));
 }
 
 void DTLS_Record_Layer::clear_read_buffer() {

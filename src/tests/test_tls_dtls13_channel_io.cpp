@@ -274,6 +274,7 @@ struct Received_Record {
       size_t payload_length;                        // NOLINT(*-non-private-member-variables-in-classes)
       std::vector<Received_Fragment> fragments;     // NOLINT(*-non-private-member-variables-in-classes)
       std::vector<TLS::RecordNumber> acknowledged;  // NOLINT(*-non-private-member-variables-in-classes)
+      Botan::secure_vector<uint8_t> payload;        // NOLINT(*-non-private-member-variables-in-classes)
 
       TLS::RecordNumber number() const { return {.epoch = epoch, .sequence_number = sequence_number}; }
 };
@@ -349,7 +350,7 @@ std::vector<Received_Datagram> decode_datagrams(Test::Result& result,
       auto& received = decoded.emplace_back(Received_Datagram{.length = datagram.size(), .records = {}});
       for(const auto& raw_record : split_records(datagram)) {
          result.require("peer accepts the record", peer.copy_data(raw_record.bytes, false /* fail loudly */));
-         const auto record = peer.next_record(raw_record.is_protected ? peer_cipher_state : nullptr);
+         auto record = peer.next_record(raw_record.is_protected ? peer_cipher_state : nullptr);
 
          if(const auto* handshake_record = std::get_if<TLS::Handshake_Record>(&record)) {
             received.records.push_back({
@@ -359,6 +360,7 @@ std::vector<Received_Datagram> decode_datagrams(Test::Result& result,
                .payload_length = handshake_record->payload.size(),
                .fragments = parse_fragments(handshake_record->payload),
                .acknowledged = {},
+               .payload = {},
             });
          } else if(const auto* ack_record = std::get_if<TLS::ACK_Record>(&record)) {
             const TLS::ACKs acks(ack_record->payload);
@@ -369,6 +371,7 @@ std::vector<Received_Datagram> decode_datagrams(Test::Result& result,
                .payload_length = ack_record->payload.size(),
                .fragments = {},
                .acknowledged = {acks.record_numbers().begin(), acks.record_numbers().end()},
+               .payload = {},
             });
          } else if(const auto* data_record = std::get_if<TLS::ApplicationData_Record>(&record)) {
             received.records.push_back({
@@ -378,6 +381,7 @@ std::vector<Received_Datagram> decode_datagrams(Test::Result& result,
                .payload_length = data_record->payload.size(),
                .fragments = {},
                .acknowledged = {},
+               .payload = std::move(data_record->payload),
             });
          } else {
             result.test_failure("peer received a handshake, ACK or application data record");
@@ -1655,9 +1659,136 @@ std::vector<Test::Result> key_updates() {
    };
 }
 
+/// Tests the application data send path, in particular the application's
+/// contract to only send data that fits within the negotiated limits (MTU and
+/// record size limit from RFC 8449).
+std::vector<Test::Result> send_application_data() {
+   using enum TLS::Handshake_Type;
+
+   return {
+      CHECK("application data at the record payload limit (MTU) is emitted as a single record",
+            [](Test::Result& result) {
+               const auto endpoints = make_endpoints(make_policy(400), Keys::ApplicationTraffic);
+
+               // The record payload limit is derived from the MTU when no record size
+               // limit was negotiated.
+               TLS::DTLS_Record_Layer rl{*endpoints.policy};
+               const size_t record_payload_limit =
+                  rl.record_payload_size_limit(*endpoints.policy, endpoints.client.cipher_state.get());
+
+               std::vector<uint8_t> payload(record_payload_limit);
+               for(size_t i = 0; i < payload.size(); ++i) {
+                  payload[i] = static_cast<uint8_t>(i % 251);
+               }
+
+               endpoints.client.io->send(payload);
+               const auto wire = decode_datagrams(
+                  result, endpoints.client.callbacks->take_datagrams(), endpoints.server.cipher_state.get());
+
+               result.require("single datagram was emitted", wire.size() == 1);
+               result.require("datagram holds a single record", wire.front().records.size() == 1);
+               const auto& record = wire.front().records.front();
+               result.test_enum_eq(
+                  "record is an application data record", record.type, TLS::Record_Type::ApplicationData);
+               result.test_is_true("record is protected with the application traffic epoch",
+                                   record.epoch.is_application_traffic());
+               result.test_sz_eq(
+                  "record payload is at the record payload limit", record.payload_length, record_payload_limit);
+               result.test_bin_eq("record payload matches the input", record.payload, payload);
+            }),
+
+      CHECK("application data within a small negotiated record size limit is emitted as a single record",
+            [](Test::Result& result) {
+               const auto endpoints = make_endpoints(make_policy(400), Keys::ApplicationTraffic);
+
+               // RFC 8449 4.
+               //    When the "record_size_limit" extension is negotiated, an
+               //    endpoint MUST NOT generate a protected record with plaintext
+               //    that is larger than the RecordSizeLimit value it receives
+               //    from its peer.
+               //
+               // The (simulated) peer advertised the minimum legal limit of 64,
+               // which leaves 63 bytes of payload per protected record. The
+               // application is expected to adhere to that limit.
+               endpoints.client.io->set_record_size_limits(64, TLS::MAX_PLAINTEXT_SIZE + 1);
+
+               const std::vector<uint8_t> payload(63, 0x42);
+
+               endpoints.client.io->send(payload);
+               const auto wire = decode_datagrams(
+                  result, endpoints.client.callbacks->take_datagrams(), endpoints.server.cipher_state.get());
+
+               result.require("single datagram was emitted", wire.size() == 1);
+               result.require("datagram holds a single record", wire.front().records.size() == 1);
+               const auto& record = wire.front().records.front();
+               result.test_enum_eq(
+                  "record is an application data record", record.type, TLS::Record_Type::ApplicationData);
+               result.test_sz_eq("record payload is at the negotiated limit", record.payload_length, 63);
+               result.test_bin_eq("record payload matches the input", record.payload, payload);
+            }),
+
+      CHECK("oversized application data is rejected",
+            [](Test::Result& result) {
+               const auto endpoints = make_endpoints(make_policy(400), Keys::ApplicationTraffic);
+
+               // Without a negotiated record size limit, the protocol's maximum
+               // plaintext size (plus the content type byte) is the applicable limit.
+               // The payload below exceeds it.
+               result.test_throws<Botan::Invalid_Argument>(
+                  "application data beyond the protocol maximum is rejected", [&] {
+                     const std::vector<uint8_t> oversized_payload(20'000, 0x42);
+                     endpoints.client.io->send(oversized_payload);
+                  });
+               result.test_is_true("nothing was emitted", endpoints.client.callbacks->datagrams().empty());
+
+               // With a negotiated record size limit, the payload must fit within it.
+               endpoints.client.io->set_record_size_limits(64, TLS::MAX_PLAINTEXT_SIZE + 1);
+               result.test_throws<Botan::Invalid_Argument>(
+                  "application data beyond the negotiated record size limit is rejected", [&] {
+                     const std::vector<uint8_t> oversized_payload(64, 0x42);
+                     endpoints.client.io->send(oversized_payload);
+                  });
+               result.test_is_true("nothing was emitted", endpoints.client.callbacks->datagrams().empty());
+            }),
+
+      CHECK("a large handshake message is fragmented to fit a small negotiated record size limit",
+            [](Test::Result& result) {
+               const auto endpoints = make_endpoints(make_policy(400), Keys::HandshakeTraffic);
+
+               // The (simulated) peer advertised the minimum legal limit of 64.
+               endpoints.server.io->set_record_size_limits(64, TLS::MAX_PLAINTEXT_SIZE + 1);
+
+               // Certificate is by far the largest message of a typical server
+               // flight; with a 64-byte limit it must be fragmented into many
+               // records of at most 63 payload bytes each.
+               const auto wire = transmit_server_flight(
+                  result,
+                  endpoints,
+                  {
+                     synthetic_message(EncryptedExtensions, TLS::EpochNumber::handshake_traffic(), 40),
+                     synthetic_message(Certificate, TLS::EpochNumber::handshake_traffic(), 900),
+                     synthetic_message(CertificateVerify, TLS::EpochNumber::handshake_traffic(), 80),
+                     synthetic_message(Finished, TLS::EpochNumber::handshake_traffic(), 32),
+                  });
+
+               for(const auto& datagram : wire) {
+                  for(const auto& record : datagram.records) {
+                     result.test_sz_lte(
+                        "handshake record honors the negotiated record size limit", record.payload_length, 63);
+                  }
+               }
+            }),
+   };
+}
+
 }  // namespace
 
-BOTAN_REGISTER_TEST_FN("tls", "tls_channel_io_dtls", send_flights, retransmissions_and_acknowledgements, key_updates);
+BOTAN_REGISTER_TEST_FN("tls",
+                       "tls_channel_io_dtls",
+                       send_flights,
+                       retransmissions_and_acknowledgements,
+                       key_updates,
+                       send_application_data);
 
 }  // namespace Botan_Tests
 

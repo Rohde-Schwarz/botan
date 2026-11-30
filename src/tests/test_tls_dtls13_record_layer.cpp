@@ -804,6 +804,110 @@ std::vector<Test::Result> protected_records() {
                result.test_is_true("epoch 0 allows more payload than protected epochs", limit_epoch0 > limit_protected);
             }),
 
+      CHECK("negotiated record size limit is respected for protected records",
+            [&](Test::Result& result) {
+               const auto cs_client = make_cipher_state(TLS::Connection_Side::Client);
+               const auto cs_server = make_cipher_state(TLS::Connection_Side::Server);
+               advance_to_application_traffic(*cs_client);
+               advance_to_application_traffic(*cs_server);
+
+               TLS::DTLS_Record_Layer rl{*policy};
+               const size_t mtu = policy->dtls_default_mtu();
+
+               // Without negotiation, the MTU-derived limit applies to both
+               // protected and unprotected records.
+               const auto default_unprotected = rl.record_payload_size_limit(*policy, nullptr);
+               const auto default_epoch0 =
+                  rl.record_payload_size_limit(*policy, cs_client.get(), TLS::EpochNumber::unprotected());
+               const auto default_protected =
+                  rl.record_payload_size_limit(*policy, cs_client.get(), TLS::EpochNumber::handshake_traffic());
+               result.test_sz_eq("unprotected records are capped by the MTU", default_unprotected, mtu - 13);
+               result.test_sz_eq("unprotected epoch records are capped by the MTU", default_epoch0, mtu - 13);
+               // 5-byte unified header, 1-byte content type, 16-byte AEAD tag
+               result.test_sz_eq("protected records are capped by the MTU", default_protected, mtu - 22);
+
+               // RFC 8449 4.
+               //    When the "record_size_limit" extension is negotiated, an
+               //    endpoint MUST NOT generate a protected record with plaintext
+               //    that is larger than the RecordSizeLimit value it receives
+               //    from its peer. Unprotected messages are not subject to this
+               //    limit.
+               //
+               // The limit applies to the complete TLSInnerPlaintext, i.e. the
+               // payload plus the encrypted content type byte. With the smallest
+               // legal limit of 64, 63 payload bytes are left per record.
+               rl.set_record_size_limits(64 /* peer's limit */, TLS::MAX_PLAINTEXT_SIZE + 1 /* our limit */);
+
+               const auto limited_protected =
+                  rl.record_payload_size_limit(*policy, cs_client.get(), TLS::EpochNumber::handshake_traffic());
+               result.test_sz_eq(
+                  "protected records honor the negotiated limit incl. content type byte", limited_protected, 63);
+               result.test_sz_eq("unprotected records are not subject to the negotiated limit",
+                                 rl.record_payload_size_limit(*policy, nullptr),
+                                 default_unprotected);
+               result.test_sz_eq(
+                  "unprotected epoch records are not subject to the negotiated limit",
+                  rl.record_payload_size_limit(*policy, cs_client.get(), TLS::EpochNumber::unprotected()),
+                  default_unprotected);
+
+               // A mid-size limit leaves room for the content type byte but is
+               // still below the MTU-derived capacity.
+               rl.set_record_size_limits(1200 /* peer's limit */, TLS::MAX_PLAINTEXT_SIZE + 1 /* our limit */);
+               result.test_sz_eq(
+                  "mid-size negotiated limit is honored",
+                  rl.record_payload_size_limit(*policy, cs_client.get(), TLS::EpochNumber::handshake_traffic()),
+                  1199);
+
+               // A limit at or above the MTU-derived capacity does not shrink
+               // the record payload limit any further.
+               rl.set_record_size_limits(TLS::MAX_PLAINTEXT_SIZE + 1 /* peer's limit */,
+                                         TLS::MAX_PLAINTEXT_SIZE + 1 /* our limit */);
+               result.test_sz_eq(
+                  "negotiated limit above the MTU capacity keeps the MTU-derived limit",
+                  rl.record_payload_size_limit(*policy, cs_client.get(), TLS::EpochNumber::handshake_traffic()),
+                  default_protected);
+            }),
+
+      CHECK("protected records honor the negotiated record size limit on the wire",
+            [&](Test::Result& result) {
+               const auto cs_client = make_cipher_state(TLS::Connection_Side::Client);
+               const auto cs_server = make_cipher_state(TLS::Connection_Side::Server);
+               advance_to_application_traffic(*cs_client);
+               advance_to_application_traffic(*cs_server);
+
+               // The sender respects the 64-byte limit advertised by its peer;
+               // the receiver advertised a limit of its own that is irrelevant
+               // for the sender's records.
+               TLS::DTLS_Record_Layer rl_out{*policy};
+               rl_out.set_record_size_limits(64 /* peer's limit */, TLS::MAX_PLAINTEXT_SIZE + 1 /* our limit */);
+
+               const std::vector<uint8_t> payload(63, 0x42);
+               const auto record =
+                  prepare_record(rl_out, *policy, TLS::Record_Type::ApplicationData, payload, cs_client.get());
+
+               // 5-byte unified header + payload + 1-byte content type + 16-byte AEAD tag
+               result.test_sz_eq("record at the negotiated limit", record.size(), 5 + 63 + 1 + 16);
+
+               // RFC 8449 4. (mirroring the TLS 1.3 record layer's check)
+               //    ... an endpoint MUST NOT generate a protected record with
+               //    plaintext that is larger than the RecordSizeLimit value it
+               //    receives from its peer.
+               result.test_throws<Botan::Invalid_Argument>("payload beyond the negotiated limit is rejected", [&] {
+                  const std::vector<uint8_t> oversized_payload(64, 0x42);
+                  prepare_record(
+                     rl_out, *policy, TLS::Record_Type::ApplicationData, oversized_payload, cs_client.get());
+               });
+
+               // The receiver accepts the record at the negotiated limit.
+               TLS::DTLS_Record_Layer rl_in{*policy};
+               rl_in.set_record_size_limits(TLS::MAX_PLAINTEXT_SIZE + 1 /* peer's limit */, 64 /* our limit */);
+               result.require("ingestion is successful", rl_in.copy_data(record, true));
+               const auto read = rl_in.next_record(cs_server.get());
+               result.require("expect getting a record", !std::holds_alternative<TLS::BytesNeeded>(read));
+               const auto content = std::get<TLS::ApplicationData_Record>(read);
+               result.test_bin_eq("payload matches", content.payload, payload);
+            }),
+
       CHECK("minimum record size is respected",
             [&](Test::Result& result) {
                const auto cs_client = make_cipher_state(TLS::Connection_Side::Client);
