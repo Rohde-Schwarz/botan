@@ -181,6 +181,11 @@ class BOTAN_TEST_API DTLS_Record_Layer final : public Record_Layer {
       /// epoch=0 incoming record sequence number (all other epochs are tracked in Cipher_State)
       uint64_t m_unprotected_read_seq_no = 0;
 
+      /// Set once a protected record from the peer was successfully deprotected
+      /// and accepted by the replay window. Used to decide whether plaintext ACK
+      /// records are still tolerated.
+      bool m_authenticated_protected_record_received = false;
+
       std::vector<RecordNumber> m_record_numbers_to_ack;
 };
 

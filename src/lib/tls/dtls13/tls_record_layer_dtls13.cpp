@@ -234,15 +234,15 @@ Record_Layer::ReadResult DTLS_Record_Layer::next_record(Cipher_State* cipher_sta
                //    epoch which is equal to or higher than the record which is
                //    being acknowledged.
                //
-               // Hence, we reject all plaintext records after establishing a
-               // cryptographic association (i.e. we have successfully received
-               // some other protected record). However, we do allow ACK records
-               // in plaintext (epoch 0) until we established a post-handshake
-               // cryptographic association (epoch 3). This allows the peer to
-               // ACK any unprotected records we might have retransmitted.
-               const bool is_ack_during_handshake =
-                  !current_read_epoch.is_application_traffic() && record.header.type == Record_Type::ACK;
-               if(current_read_epoch.is_protected() && !is_ack_during_handshake) {
+               // Until a protected record from the peer was successfully
+               // deprotected, a plaintext ACK is therefore still legitimate,
+               // e.g. an ACK of (fragmented) ServerHello records. Afterwards,
+               // we no longer accept plaintext ACKs.
+               const bool during_the_handshake = !current_read_epoch.is_application_traffic();
+               const bool peer_never_sent_encrypted_records = !m_authenticated_protected_record_received;
+               const bool is_tolerated_plaintext_ack =
+                  record.header.type == Record_Type::ACK && during_the_handshake && peer_never_sent_encrypted_records;
+               if(current_read_epoch.is_protected() && !is_tolerated_plaintext_ack) {
                   return std::nullopt;
                }
 
@@ -301,6 +301,10 @@ Record_Layer::ReadResult DTLS_Record_Layer::next_record(Cipher_State* cipher_sta
                auto& window = replay_window_for_epoch(record.epoch.value());
                if(!window.accept(record.sequence_number.value())) {
                   maybe_next_record.reset();
+               } else if(record.epoch->is_protected()) {
+                  // A protected record that was successfully deprotected and
+                  // passed the replay window proves that the peer holds keys.
+                  m_authenticated_protected_record_received = true;
                }
             },
             *maybe_next_record);
