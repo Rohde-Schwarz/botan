@@ -314,6 +314,10 @@ void DTLS_Channel_IO::notify_closed_for_writing() {
    m_ack_timer.cancel();
    m_retransmission_timer.cancel();
    m_outgoing_datagram.clear();
+
+   // Even when a currently-pending KeyUpdate were to be ACKed by the peer now,
+   // we wouldn't be able to send anything under the new keys anymore...
+   m_pending_key_update_record.reset();
 }
 
 std::optional<std::chrono::milliseconds> DTLS_Channel_IO::next_retransmission_timeout() const {
