@@ -202,8 +202,17 @@ std::vector<Test::Result> read_clienthello_record() {
                result.test_enum_eq("received handshake", record.type, TLS::Record_Type::Handshake);
 
                rl2.disable_receiving_compat_mode();
-               result.test_throws<TLS::TLS_Exception>("dtls10 record throws in strict mode",
-                                                      [&] { rl2.copy_data(dtls10_record, false); });
+
+               // RFC 9147 Section 4.
+               //    legacy_record_version: This value MUST be set to {254, 253} for all
+               //    records other than the initial ClientHello (i.e., one not generated
+               //    after a HelloRetryRequest), where it may also be {254, 255} for
+               //    compatibility purposes. It MUST be ignored for all purposes.
+               //
+               // I.e., we also must not reject such a record. It may even come from an
+               // off-path attacker in DTLS.
+               result.test_no_throw("dtls10 record is not early-rejected in strict mode",
+                                    [&] { rl2.copy_data(dtls10_record, false); });
             }),
 
       CHECK("epoch 0 round-trip with duplicate rejection",

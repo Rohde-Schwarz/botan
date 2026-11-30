@@ -140,16 +140,6 @@ PlaintextRecord_DTLS DTLS_Record_Layer::read_plaintext_record(BufferSlicer& bs) 
       throw TLS_Exception(AlertType::DecodeError, "Received DTLSPlaintext with truncated payload");
    }
 
-   // RFC 9147 Section 4.
-   //    legacy_record_version: This value MUST be set to {254, 253} for all
-   //    records other than the initial ClientHello (i.e., one not generated
-   //    after a HelloRetryRequest), where it may also be {254, 255} for
-   //    compatibility purposes.
-   if(header.legacy_version != Protocol_Version::DTLS_V12 &&
-      (header.legacy_version != Protocol_Version::DTLS_V10 || !receiving_compat_mode())) {
-      throw TLS_Exception(Alert::IllegalParameter, "Received unexpected record version");
-   }
-
    return {
       .header = header,
       .payload = bs.copy_as_secure_vector(header.length),
