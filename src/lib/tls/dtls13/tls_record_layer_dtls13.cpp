@@ -283,7 +283,7 @@ Record_Layer::ReadResult DTLS_Record_Layer::next_record(Cipher_State* cipher_sta
          //
          // We only check the deprotection failure limit if the previous record
          // actually failed deprotection.
-         if(cs != nullptr && cs->current_read_epoch_deprotection_failures() >= m_deprotection_failure_limit) {
+         if(cs != nullptr && cs->current_read_epoch_deprotection_failures() > m_deprotection_failure_limit) {
             throw TLS_Exception(Alert::BadRecordMac, "Too many deprotection failures in current read epoch");
          }
       } else {

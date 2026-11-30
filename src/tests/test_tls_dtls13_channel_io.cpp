@@ -1632,22 +1632,26 @@ std::vector<Test::Result> key_updates() {
                expect_application_data(result, {wire[1]}, old_epoch);
             }),
 
-      CHECK("a deprotection failure limit of zero or one does not provoke KeyUpdates",
-            [=](Test::Result& result) {
-               for(const size_t failure_limit : {0, 1}) {
-                  Exchange exchange(result, Keys::ApplicationTraffic, failure_limit);
-                  exchange.commit();
+      CHECK(
+         "a deprotection failure limit of zero or one does not provoke KeyUpdates",
+         [=](Test::Result& result) {
+            for(const size_t failure_limit : {0, 1}) {
+               Exchange exchange(result, Keys::ApplicationTraffic, failure_limit);
+               exchange.commit();
 
-                  expect_application_data(result, exchange.send_server_application_data(), old_epoch);
+               expect_application_data(result, exchange.send_server_application_data(), old_epoch);
 
-                  result.test_throws<TLS::TLS_Exception>("first deprotection failure closes the connection",
-                                                         "Too many deprotection failures in current read epoch",
-                                                         [&] { exchange.server_receives_tampered_records(1); });
-
-                  result.test_is_true("no KeyUpdate was triggered before closing",
-                                      exchange.take_server_output().empty());
+               if(failure_limit == 1) {
+                  result.test_no_throw("first deprotection failure does not exceed the limit",
+                                       [&] { exchange.server_receives_tampered_records(1); });
                }
-            }),
+               result.test_throws<TLS::TLS_Exception>("deprotection failures exceeding the limit close the connection",
+                                                      "Too many deprotection failures in current read epoch",
+                                                      [&] { exchange.server_receives_tampered_records(1); });
+
+               result.test_is_true("no KeyUpdate was triggered before closing", exchange.take_server_output().empty());
+            }
+         }),
    };
 }
 

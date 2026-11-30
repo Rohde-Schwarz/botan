@@ -414,6 +414,12 @@ std::vector<Test::Result> protected_records() {
                   "one deprotection failure counted", cs_server->current_read_epoch_deprotection_failures(), 1);
 
                result.require("ingest second tampered record", rl_in.copy_data(wire, true));
+               result.test_is_true("second authentication failure is silently discarded",
+                                   std::holds_alternative<TLS::BytesNeeded>(rl_in.next_record(cs_server.get())));
+               result.test_u64_eq(
+                  "two deprotection failures counted", cs_server->current_read_epoch_deprotection_failures(), 2);
+
+               result.require("ingest third tampered record", rl_in.copy_data(wire, true));
                result.test_throws<TLS::TLS_Exception>("deprotection failure limit exceeded",
                                                       "Too many deprotection failures in current read epoch",
                                                       [&] { rl_in.next_record(cs_server.get()); });
