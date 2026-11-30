@@ -932,7 +932,7 @@ class BOTAN_PUBLIC_API(2, 0) BSI_TR_02102_2 : public Policy {
 };
 
 /**
-* Policy for DTLS. We require DTLS v1.2 and an AEAD mode.
+* Policy for DTLS. We require DTLS v1.2 or v1.3 and an AEAD mode.
 */
 class BOTAN_PUBLIC_API(2, 0) Datagram_Policy : public Policy {
    public:
@@ -942,9 +942,9 @@ class BOTAN_PUBLIC_API(2, 0) Datagram_Policy : public Policy {
 
       bool allow_tls13() const override { return false; }
 
-      bool allow_dtls12() const override { return true; }
-
-      bool allow_dtls13() const override { return true; }
+      // We don't enable DTLS 1.2/1.3 explicitly because we assume that the
+      // default policy (from which we inherit) always enables it when it is
+      // available in the given build of the library.
 };
 
 /*
