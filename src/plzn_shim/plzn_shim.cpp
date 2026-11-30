@@ -1278,6 +1278,11 @@ int main(int argc, char* argv[]) {
       return 2;
    }
 
+#if !defined(BOTAN_HAS_DTLS_13)
+   if(cfg.requests_dtls13()) {
+      plzn::report_unsupported("versions", "Botan does not support DTLS 1.3 in this build");
+   }
+#endif
    if(!cfg.is_dtls() && (cfg.min_version.value_or(0x0303) < 0x0303 || cfg.max_version.value_or(0x0304) < 0x0303)) {
       plzn::report_unsupported("versions", "Botan 3 does not implement TLS 1.0 or TLS 1.1");
    }
