@@ -718,6 +718,59 @@ std::vector<Test::Result> protected_records() {
                                    std::holds_alternative<TLS::BytesNeeded>(rl_in2.next_record(cs_server.get())));
             }),
 
+      CHECK("plaintext ACK records are discarded after successfully receiving a protected record",
+            [&](Test::Result& result) {
+               const auto cs_client = make_cipher_state(TLS::Connection_Side::Client);
+               const auto cs_server = make_cipher_state(TLS::Connection_Side::Server);
+
+               TLS::DTLS_Record_Layer rl_out{*policy};
+               TLS::DTLS_Record_Layer rl_in{*policy};
+
+               // Successfully deprotecting a protected record proves that the
+               // peer is able to send authenticated records. From that point
+               // on, plaintext ACK records must not be acted upon anymore and
+               // are discarded like any other plaintext record (RFC 9147
+               // 4.2.1: records from earlier epochs are discarded).
+               const auto protected_record =
+                  prepare_handshake_record(rl_out, *policy, Botan::hex_decode("deadbeef"), cs_client.get());
+               result.require("ingest protected record", rl_in.copy_data(protected_record, true));
+               const auto protected_read = rl_in.next_record(cs_server.get());
+               result.require("protected record is delivered",
+                              !std::holds_alternative<TLS::BytesNeeded>(protected_read));
+
+               const auto plaintext_ack =
+                  prepare_record(rl_out, *policy, TLS::Record_Type::ACK, Botan::hex_decode("deadbeef"));
+               result.require("ingest plaintext ACK", rl_in.copy_data(plaintext_ack, true));
+               result.test_is_true("plaintext ACK is discarded after a protected record was received",
+                                   std::holds_alternative<TLS::BytesNeeded>(rl_in.next_record(cs_server.get())));
+
+               // The same holds when the cryptographic association is torn
+               // down from the write direction (e.g. after sending a
+               // close_notify alert, which clears our write keys): the peer
+               // has already proven that it can send authenticated records,
+               // so plaintext ACKs must still be ignored.
+               cs_server->clear_write_keys();
+               result.test_is_false("no cryptographic association after clearing the write keys",
+                                    cs_server->has_cryptographic_association());
+
+               result.require("ingest plaintext ACK without cryptographic association",
+                              rl_in.copy_data(plaintext_ack, false));
+               result.test_is_true("plaintext ACK is still discarded without a cryptographic association",
+                                   std::holds_alternative<TLS::BytesNeeded>(rl_in.next_record(cs_server.get())));
+
+               // This also pins down copy_data() itself: a syntactically
+               // valid but semantically invalid plaintext record (epoch
+               // != 0) is discarded instead of tearing down the connection,
+               // although the caller reports that no cryptographic
+               // association exists anymore.
+               auto semantically_invalid_ack = plaintext_ack;
+               semantically_invalid_ack[3] = 0x00;  // epoch high byte
+               semantically_invalid_ack[4] = 0x01;  // epoch low byte -> epoch 1
+               result.test_is_false(
+                  "semantically invalid plaintext record is discarded without a cryptographic association",
+                  rl_in.copy_data(semantically_invalid_ack, false));
+            }),
+
       CHECK("a protected record without a length field consumes the rest of the datagram",
             [&](Test::Result& result) {
                const auto cs_client = make_cipher_state(TLS::Connection_Side::Client);

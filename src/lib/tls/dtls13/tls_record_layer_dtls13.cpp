@@ -83,12 +83,12 @@ bool DTLS_Record_Layer::copy_data(std::span<const uint8_t> data_from_peer, bool 
          return false;
       }
 
-      if(has_cryptographic_association) {
-         // We successfully established a cryptographic association with this
-         // peer and, therefore, expect protected communication with only this
-         // peer. Any records recognizable as semantically invalid even before
-         // deprotection are therefore considered an active attack by some other
-         // party and discarded.
+      // Note that `has_cryptographic_association` might turn from true to false
+      // when we close our write end on the connection. But once we received any
+      // protected record from the peer, we always treat them as 'authenticated'.
+      if(has_cryptographic_association || m_authenticated_protected_record_received) {
+         // Any records recognizable as semantically invalid even before
+         // deprotection are considered an active attack and discarded.
          return false;
       }
 
