@@ -459,6 +459,17 @@ void DTLS_Channel_IO::process(const Handshake_Record& record) {
    //       flight from the peer. This is a hard requirement in TLS 1.3.
    if(result == Handshake_Layer::CopyDataResult::Consumed ||
       result == Handshake_Layer::CopyDataResult::ConsumedPartially) {
+      // RFC 9147 Section 4.5.2: plaintext (epoch 0) records are
+      // unauthenticated. They neither trip nor reset the limit of useless
+      // records. Records whose fragments were all duplicates
+      // (DiscardedDuplicate) are likewise neutral: they are re-acknowledged
+      // but must not refill the budget of a flooding peer.
+      if(record.epoch->is_protected()) {
+         if(auto channel = m_channel.lock()) {
+            channel->notify_useful_handshake_record();
+         }
+      }
+
       if(!record.epoch->is_application_traffic()) {
          maybe_clear_retransmission_buffer();
       }
@@ -551,7 +562,8 @@ void DTLS_Channel_IO::process(const ACK_Record& ack_record) {
       throw TLS_Exception(Alert::IllegalParameter, "ACK record refers to an invalid record number");
    }
 
-   if(record_layer().handle_acknowledgements(acks)) {
+   const auto ack_effect = record_layer().handle_acknowledgements(acks);
+   if(ack_effect == ACK_Effect::ACKed_Everything) {
       // RFC 9147 5.8.1
       //    Upon receiving an ACK for a complete flight, the implementation
       //    cancels all retransmissions and either remains in WAITING, or, if
@@ -566,6 +578,20 @@ void DTLS_Channel_IO::process(const ACK_Record& ack_record) {
          m_retransmission_timer.stop_retransmissions();
       } else {
          m_retransmission_timer.cancel();
+      }
+   } else if(auto channel = m_channel.lock()) {
+      // RFC 9147 Section 4.5.2
+      //    In general, invalid records SHOULD be silently discarded [...].
+      //
+      // Plaintext (epoch 0) ACK records are unauthenticated. They neither trip
+      // nor reset the limit of useless records, so that an off-path attacker
+      // cannot tear down an association with forged ACK records.
+      if(ack_effect == ACK_Effect::ACKed_Nothing) {
+         if(ack_record.epoch->is_protected()) {
+            channel->notify_useless_acknowledgement();
+         }
+      } else {
+         channel->notify_useful_acknowledgement();
       }
    }
 

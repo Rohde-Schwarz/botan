@@ -279,8 +279,26 @@ void Channel_Impl_13::send_flight(std::vector<Flight::Message> flight, Expected_
    m_channel_io->send(std::move(flight), expected);
 }
 
-std::optional<BytesNeeded> Channel_Impl_13::process(Handshake_Message_13 handshake_msg) {
+void Channel_Impl_13::notify_useless_acknowledgement() {
+   note_useless_record(policy());
+}
+
+void Channel_Impl_13::notify_useful_acknowledgement() {
    reset_useless_records();
+}
+
+void Channel_Impl_13::notify_useful_handshake_record() {
+   reset_useless_records();
+}
+
+std::optional<BytesNeeded> Channel_Impl_13::process(Handshake_Message_13 handshake_msg) {
+   if(!is_datagram()) {
+      // For DTLS, the handshake record that carried (a fragment of) this
+      // message already reset the count in DTLS_Channel_IO::process(), where
+      // the record's protection epoch is known. Completing a message that was
+      // reassembled from plaintext records is not progress of its own.
+      reset_useless_records();
+   }
    process_handshake_msg(std::move(handshake_msg));
 
 #if defined(BOTAN_HAS_TLS_DOWNGRADE_SUPPORT)
@@ -352,7 +370,15 @@ void Channel_Impl_13::process(const Alert_Record& alert_record) {
    const bool is_fatal_error_alert = is_error_alert(alert) && alert.is_fatal();
 
    if(!is_close_notify_alert(alert) && !is_fatal_error_alert) {
-      note_useless_record(policy());
+      // RFC 9147 Section 4.5.2
+      //    In general, invalid records SHOULD be silently discarded [...].
+      //
+      // Plaintext (epoch 0) records are unauthenticated. They neither trip nor
+      // reset the limit of useless records, so that an off-path attacker
+      // cannot tear down an association with forged warning alerts.
+      if(!alert_record.epoch.has_value() || alert_record.epoch->is_protected()) {
+         note_useless_record(policy());
+      }
    }
 
    if(is_fatal_error_alert) {
@@ -368,9 +394,16 @@ void Channel_Impl_13::process(const Alert_Record& alert_record) {
 }
 
 void Channel_Impl_13::process(const ChangeCipherSpec_Record& ccs_record) {
-   BOTAN_UNUSED(ccs_record);
    process_dummy_change_cipher_spec();
-   note_useless_record(policy());
+   // RFC 9147 Section 5
+   //    DTLS implementations do not use the TLS 1.3 "compatibility mode" [...].
+   //
+   // Dummy CCS records are always plaintext in DTLS 1.3 and plaintext records
+   // are unauthenticated (RFC 9147 Section 4.5.2). They neither trip nor reset
+   // the limit of useless records.
+   if(!ccs_record.epoch.has_value() || ccs_record.epoch->is_protected()) {
+      note_useless_record(policy());
+   }
 }
 
 void Channel_Impl_13::process(const ApplicationData_Record& record) {

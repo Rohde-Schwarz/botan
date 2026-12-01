@@ -31,6 +31,22 @@ class Callbacks;
 class Policy;
 
 /**
+ * Indicates the effect of applying an ACK message to the list of
+ * unacknowledged outgoing handshake records.
+ */
+enum class [[nodiscard]] ACK_Effect : uint8_t {
+   /// No outstanding record was acknowledged, e.g., because the ACK was
+   /// redundant, referenced unknown records, or nothing was outstanding.
+   ACKed_Nothing,
+
+   /// At least one outstanding record was acknowledged, but others remain.
+   ACKed_Something,
+
+   /// All previously outstanding records were acknowledged.
+   ACKed_Everything,
+};
+
+/**
  * Implementation of the DTLS 1.3 record protocol layer
  *
  * This component transforms bytes received from the peer into bytes
@@ -139,10 +155,9 @@ class BOTAN_TEST_API DTLS_Record_Layer final : public Record_Layer {
        * Processes an incoming ACK message and removes all acknowledged records
        * from the list of unacknowledged outgoing handshake records.
        *
-       * @returns true if there are no more unacknowledged records left, false
-       *          otherwise
+       * @returns the effect the ACK had on the list of unacknowledged records
        */
-      bool handle_acknowledgements(const ACKs& ack_payload);
+      ACK_Effect handle_acknowledgements(const ACKs& ack_payload);
 
       bool has_unacknowledged_record(const RecordNumber& record_number) const;
       bool has_unacknowledged_records() const;

@@ -516,14 +516,23 @@ ACKs DTLS_Record_Layer::acknowledgements() const {
    return ACKs(m_record_numbers_to_ack);
 }
 
-bool DTLS_Record_Layer::handle_acknowledgements(const ACKs& acks) {
+ACK_Effect DTLS_Record_Layer::handle_acknowledgements(const ACKs& acks) {
+   const auto unacked_before = m_unacked_outgoing_handshake_records.size();
+
    std::erase_if(m_unacked_outgoing_handshake_records, [&](const auto& record_info) {
       return std::any_of(
          acks.record_numbers().begin(), acks.record_numbers().end(), [&](const auto& acked_record_number) {
             return value_exists(record_info.record_numbers, acked_record_number);
          });
    });
-   return !has_unacknowledged_records();
+
+   if(m_unacked_outgoing_handshake_records.size() == unacked_before) {
+      return ACK_Effect::ACKed_Nothing;
+   }
+
+   return m_unacked_outgoing_handshake_records.empty()  //
+             ? ACK_Effect::ACKed_Everything
+             : ACK_Effect::ACKed_Something;
 }
 
 bool DTLS_Record_Layer::has_unacknowledged_record(const RecordNumber& record_number) const {

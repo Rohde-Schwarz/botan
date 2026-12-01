@@ -244,23 +244,23 @@ std::vector<Test::Result> read_clienthello_record() {
                }
             }),
 
-      CHECK(
-         "records from a partially invalid datagram are dropped entirely",
-         [&](Test::Result& result) {
-            // Records are committed to the read buffer only once the
-            // entire datagram was parsed successfully
-            TLS::DTLS_Record_Layer rl_out{*policy};
-            TLS::DTLS_Record_Layer rl_in{*policy};
+      CHECK("records from a partially invalid datagram are dropped entirely",
+            [&](Test::Result& result) {
+               // Records are committed to the read buffer only once the
+               // entire datagram was parsed successfully
+               TLS::DTLS_Record_Layer rl_out{*policy};
+               TLS::DTLS_Record_Layer rl_in{*policy};
 
-            const auto valid_record = prepare_handshake_record(rl_out, *policy, Botan::hex_decode("deadbeef"));
+               const auto valid_record = prepare_handshake_record(rl_out, *policy, Botan::hex_decode("deadbeef"));
 
-            // A truncated record header trails the valid record, rendering
-            // the entire datagram syntactically invalid.
-            const auto datagram = Botan::concat<std::vector<uint8_t>>(valid_record, std::array<uint8_t, 2>{0x16, 0xFE});
-            result.test_is_false("partially invalid datagram is discarded", rl_in.copy_data(datagram, false));
-            result.test_is_true("valid record was not committed either",
-                                std::holds_alternative<TLS::BytesNeeded>(rl_in.next_record()));
-         }),
+               // A truncated record header trails the valid record, rendering
+               // the entire datagram syntactically invalid.
+               const auto datagram =
+                  Botan::concat<std::vector<uint8_t>>(valid_record, std::array<uint8_t, 2>{0x16, 0xFE});
+               result.test_is_false("partially invalid datagram is discarded", rl_in.copy_data(datagram, false));
+               result.test_is_true("valid record was not committed either",
+                                   std::holds_alternative<TLS::BytesNeeded>(rl_in.next_record()));
+            }),
    };
 }
 
@@ -1188,8 +1188,9 @@ std::vector<Test::Result> retransmission() {
                result.test_is_true("acknowledgement is queued", rl_in.has_outstanding_acknowledgements());
 
                // The sender consumes the ACK record and stops retransmitting.
-               result.test_is_true("all records acknowledged",
-                                   rl_out.handle_acknowledgements(rl_in.acknowledgements()));
+               result.test_enum_eq("all records acknowledged",
+                                   rl_out.handle_acknowledgements(rl_in.acknowledgements()),
+                                   TLS::ACK_Effect::ACKed_Everything);
                result.test_is_true("no unacknowledged records", !rl_out.has_unacknowledged_records());
                result.test_is_true("nothing left to retransmit",
                                    rl_out.prepare_unacknowledged_records(*policy, nullptr).empty());
@@ -1226,16 +1227,71 @@ std::vector<Test::Result> retransmission() {
                result.test_is_true("retransmission of second record is pending", rl.has_unacknowledged_record(rn_b2));
 
                const TLS::RecordNumber bogus{TLS::EpochNumber::handshake_traffic(), 42};
-               result.test_is_false("unknown acknowledgement is ignored",
-                                    rl.handle_acknowledgements(TLS::ACKs({bogus})));
+               result.test_enum_eq("unknown acknowledgement is ignored",
+                                   rl.handle_acknowledgements(TLS::ACKs({bogus})),
+                                   TLS::ACK_Effect::ACKed_Nothing);
                result.test_is_true("records are still pending", rl.has_unacknowledged_records());
 
                // Acknowledge the original transmission of the first record
                // and the retransmission of the second record.
-               result.test_is_true("all records acknowledged", rl.handle_acknowledgements(TLS::ACKs({rn_a1, rn_b2})));
+               result.test_enum_eq("all records acknowledged",
+                                   rl.handle_acknowledgements(TLS::ACKs({rn_a1, rn_b2})),
+                                   TLS::ACK_Effect::ACKed_Everything);
                result.test_is_true("no unacknowledged records", !rl.has_unacknowledged_records());
                result.test_is_true("nothing left to retransmit",
                                    rl.prepare_unacknowledged_records(*policy, nullptr).empty());
+            }),
+
+      CHECK("effects of an ACK on the resend buffer",
+            [&](Test::Result& result) {
+               TLS::DTLS_Record_Layer rl{*policy};
+
+               // With nothing outstanding, an ACK cannot acknowledge anything:
+               // the (previously and still empty) resend buffer stays empty.
+               const TLS::RecordNumber unknown{TLS::EpochNumber::handshake_traffic(), 42};
+               result.test_enum_eq("empty resend buffer -> ACKed_Nothing",
+                                   rl.handle_acknowledgements(TLS::ACKs({unknown})),
+                                   TLS::ACK_Effect::ACKed_Nothing);
+
+               // Even an ACK for a record number that was outstanding before
+               // the resend buffer was cleared (e.g. implicitly acknowledged by
+               // handshake progress) does not acknowledge anything.
+               Botan::secure_vector<uint8_t> out;
+               const auto rn_cleared = rl.prepare_handshake_record(packed(payload1), out, *policy, nullptr);
+               rl.clear_resend_buffer();
+               result.test_is_true("resend buffer is empty", !rl.has_unacknowledged_records());
+               result.test_enum_eq("ACK for a cleared buffer -> ACKed_Nothing",
+                                   rl.handle_acknowledgements(TLS::ACKs({rn_cleared})),
+                                   TLS::ACK_Effect::ACKed_Nothing);
+
+               // With two records outstanding, an ACK without record numbers
+               // and an ACK for unknown record numbers are both no-ops.
+               Botan::secure_vector<uint8_t> out_a;
+               Botan::secure_vector<uint8_t> out_b;
+               const auto rn_a = rl.prepare_handshake_record(packed(payload1), out_a, *policy, nullptr);
+               const auto rn_b = rl.prepare_handshake_record(packed(payload2), out_b, *policy, nullptr);
+               result.require("two records are outstanding", rl.has_unacknowledged_records());
+
+               result.test_enum_eq("empty ACK -> ACKed_Nothing",
+                                   rl.handle_acknowledgements(TLS::ACKs(std::vector<TLS::RecordNumber>{})),
+                                   TLS::ACK_Effect::ACKed_Nothing);
+               result.test_enum_eq("ACK for unknown record numbers -> ACKed_Nothing",
+                                   rl.handle_acknowledgements(TLS::ACKs({unknown})),
+                                   TLS::ACK_Effect::ACKed_Nothing);
+               result.test_is_true("both records are still outstanding", rl.has_unacknowledged_records());
+
+               // An ACK covering one of the outstanding records makes partial
+               // progress; the other one remains to be retransmitted.
+               result.test_enum_eq("partial ACK -> ACKed_Something",
+                                   rl.handle_acknowledgements(TLS::ACKs({rn_a})),
+                                   TLS::ACK_Effect::ACKed_Something);
+               result.test_is_true("one record is still outstanding", rl.has_unacknowledged_records());
+
+               // The ACK for the remaining record completes the flight.
+               result.test_enum_eq("complete ACK -> ACKed_Everything",
+                                   rl.handle_acknowledgements(TLS::ACKs({rn_b})),
+                                   TLS::ACK_Effect::ACKed_Everything);
+               result.test_is_true("no records are outstanding", !rl.has_unacknowledged_records());
             }),
 
       CHECK(
