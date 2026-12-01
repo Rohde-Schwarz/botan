@@ -280,13 +280,7 @@ void Channel_Impl_13::send_flight(std::vector<Flight::Message> flight, Expected_
 }
 
 std::optional<BytesNeeded> Channel_Impl_13::process(Handshake_Message_13 handshake_msg) {
-   if(!is_datagram()) {
-      // For DTLS, the handshake record that carried (a fragment of) this
-      // message already reset the count in DTLS_Channel_IO::process(), where
-      // the record's protection epoch is known. Completing a message that was
-      // reassembled from plaintext records is not progress of its own.
-      reset_useless_records();
-   }
+   reset_useless_records();
    process_handshake_msg(std::move(handshake_msg));
 
 #if defined(BOTAN_HAS_TLS_DOWNGRADE_SUPPORT)
@@ -382,14 +376,19 @@ void Channel_Impl_13::process(const Alert_Record& alert_record) {
 }
 
 void Channel_Impl_13::process(const ChangeCipherSpec_Record& ccs_record) {
+   // A more graceful check was already performed in the Record_Layer.
+   BOTAN_ASSERT_IMPLICATION(ccs_record.epoch.has_value(),
+                            ccs_record.epoch->is_unprotected(),
+                            "CCS records are always unprotected in DTLS 1.3");
+
    process_dummy_change_cipher_spec();
-   // RFC 9147 Section 5
-   //    DTLS implementations do not use the TLS 1.3 "compatibility mode" [...].
-   //
-   // Dummy CCS records are always plaintext in DTLS 1.3 and plaintext records
-   // are unauthenticated (RFC 9147 Section 4.5.2). They neither trip nor reset
-   // the limit of useless records.
-   if(!ccs_record.epoch.has_value() || ccs_record.epoch->is_protected()) {
+
+   // In TLS 1.3, a dummy CCS record is a "compatibility" artefact and does not
+   // carry any further value, thereby counting towards the useless record
+   // limit. In DTLS 1.3, it may only occur during a downgrade to DTLS 1.2, but
+   // unprotected records in DTLS don't count towards this limit in the first
+   // place because they may come from an off-path attacker.
+   if(m_flavor.is_streaming()) {
       note_useless_record(policy());
    }
 }
