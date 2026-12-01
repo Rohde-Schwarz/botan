@@ -459,17 +459,6 @@ void DTLS_Channel_IO::process(const Handshake_Record& record) {
    //       flight from the peer. This is a hard requirement in TLS 1.3.
    if(result == Handshake_Layer::CopyDataResult::Consumed ||
       result == Handshake_Layer::CopyDataResult::ConsumedPartially) {
-      // RFC 9147 Section 4.5.2: plaintext (epoch 0) records are
-      // unauthenticated. They neither trip nor reset the limit of useless
-      // records. Records whose fragments were all duplicates
-      // (DiscardedDuplicate) are likewise neutral: they are re-acknowledged
-      // but must not refill the budget of a flooding peer.
-      if(record.epoch->is_protected()) {
-         if(auto channel = m_channel.lock()) {
-            channel->notify_useful_handshake_record();
-         }
-      }
-
       if(!record.epoch->is_application_traffic()) {
          maybe_clear_retransmission_buffer();
       }
@@ -536,6 +525,28 @@ void DTLS_Channel_IO::process(const Handshake_Record& record) {
       //
       // Note: This mirrors the behavior of BoringSSL (crbug.com/383016430).
    }
+
+   // Tracking useless records protects against an authenticated misbehaving
+   // peer, only.
+   if(auto channel = m_channel.lock(); channel != nullptr && record.epoch->is_protected()) {
+      switch(result) {
+         case Handshake_Layer::CopyDataResult::Consumed:
+         case Handshake_Layer::CopyDataResult::ConsumedPartially:
+            // The record contained some new fragment that was kept.
+            channel->reset_useless_records();
+            break;
+         case Handshake_Layer::CopyDataResult::Discarded:
+            // The record was discarded (e.g. because it contained fragments that
+            // are too far in the future).
+            channel->note_useless_record(policy());
+            break;
+         case Handshake_Layer::CopyDataResult::DiscardedDuplicate:
+            // The record contained only duplicate fragments. This is "neutral"
+            // and does not count toward the limit of useless records.
+            // Otherwise, a large retransmitted flight could exhaust the limit.
+            break;
+      }
+   }
 }
 
 void DTLS_Channel_IO::process(const ACK_Record& ack_record) {
@@ -579,19 +590,15 @@ void DTLS_Channel_IO::process(const ACK_Record& ack_record) {
       } else {
          m_retransmission_timer.cancel();
       }
-   } else if(auto channel = m_channel.lock()) {
-      // RFC 9147 Section 4.5.2
-      //    In general, invalid records SHOULD be silently discarded [...].
-      //
-      // Plaintext (epoch 0) ACK records are unauthenticated. They neither trip
-      // nor reset the limit of useless records, so that an off-path attacker
-      // cannot tear down an association with forged ACK records.
+   }
+
+   // Tracking useless messages protects against an authenticated misbehaving
+   // peer, only.
+   if(auto channel = m_channel.lock(); channel != nullptr && ack_record.epoch->is_protected()) {
       if(ack_effect == ACK_Effect::ACKed_Nothing) {
-         if(ack_record.epoch->is_protected()) {
-            channel->notify_useless_acknowledgement();
-         }
+         channel->note_useless_record(policy());
       } else {
-         channel->notify_useful_acknowledgement();
+         channel->reset_useless_records();
       }
    }
 

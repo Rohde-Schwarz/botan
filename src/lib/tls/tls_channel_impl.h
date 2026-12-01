@@ -35,6 +35,7 @@ namespace TLS {
 
 class Client;
 class Server;
+class DTLS_Channel_IO;
 
 class Channel_Impl : public std::enable_shared_from_this<Channel_Impl> {
    protected:
@@ -278,6 +279,7 @@ class Channel_Impl : public std::enable_shared_from_this<Channel_Impl> {
 
       friend class Client;
       friend class Server;
+      friend class DTLS_Channel_IO;
 
       void set_io_buffer_size(size_t io_buf_sz) {
          BOTAN_STATE_CHECK(m_downgrade_info);
