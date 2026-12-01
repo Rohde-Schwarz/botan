@@ -279,18 +279,6 @@ void Channel_Impl_13::send_flight(std::vector<Flight::Message> flight, Expected_
    m_channel_io->send(std::move(flight), expected);
 }
 
-void Channel_Impl_13::notify_useless_acknowledgement() {
-   note_useless_record(policy());
-}
-
-void Channel_Impl_13::notify_useful_acknowledgement() {
-   reset_useless_records();
-}
-
-void Channel_Impl_13::notify_useful_handshake_record() {
-   reset_useless_records();
-}
-
 std::optional<BytesNeeded> Channel_Impl_13::process(Handshake_Message_13 handshake_msg) {
    if(!is_datagram()) {
       // For DTLS, the handshake record that carried (a fragment of) this
