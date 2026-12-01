@@ -107,30 +107,6 @@ class Channel_Impl_13 : public Channel_Impl {
       void shutdown();
 
       /**
-      * Called by the DTLS Channel_IO when a received ACK record did not
-      * acknowledge anything that was still outstanding. Such an ACK arrives
-      * without any effect and counts toward the limit of useless records.
-      * Note that only authenticated (protected epoch) ACK records may be
-      * reported here.
-      */
-      void notify_useless_acknowledgement();
-
-      /**
-      * Called by the DTLS Channel_IO when a received ACK record retired at
-      * least one outstanding record. This resets the count of consecutive
-      * useless records.
-      */
-      void notify_useful_acknowledgement();
-
-      /**
-      * Called by the DTLS Channel_IO when a received handshake record contained
-      * at least one fragment that was consumed or buffered. This resets the
-      * count of consecutive useless records. Note that only authenticated
-      * (protected epoch) handshake records may be reported here.
-      */
-      void notify_useful_handshake_record();
-
-      /**
       * Attempt to update the session's traffic key material
       * Note that this is possible with a TLS 1.3 channel, only.
       *
