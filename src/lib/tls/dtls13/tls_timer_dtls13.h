@@ -223,7 +223,7 @@ class SingleshotTimer final {
 };
 
 /**
- * DTLS retransmission timer implementing the schedule of RFC 6347 sec 4.2.4.1:
+ * DTLS retransmission timer implementing the schedule of RFC 9147 5.8.2:
  * the timeout starts at the policy's initial value and doubles with each
  * retransmission, capped at the policy's maximum. Additionally, a "flight
  * timeout" can be configured to bound the waiting time for progress from the

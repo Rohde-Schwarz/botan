@@ -31,7 +31,7 @@ namespace Botan::TLS {
 
 namespace {
 
-// RFC 8446 5.2
+// RFC 9846 5.2
 //    type:  The TLSPlaintext.type value containing the content type of the record.
 constexpr size_t content_type_tag_length = 1;
 
@@ -125,8 +125,8 @@ bool DTLS_Record_Layer::read_datagram(std::span<const uint8_t> datagram) {
 
    // Only commit the records found in the passed-in datagram once the entire
    // datagram has been successfully processed. This way, records from a
-   // datagram that is later found to be invalid (e.g., due to a bad MAC) will
-   // not be added to the read buffer.
+   // datagram that included an invalid record (e.g., due to decoding error)
+   // will not be added to the read buffer.
    m_incoming_records.insert(m_incoming_records.end(),
                              std::make_move_iterator(records_in_this_datagram.begin()),
                              std::make_move_iterator(records_in_this_datagram.end()));
@@ -345,7 +345,7 @@ RecordNumber DTLS_Record_Layer::prepare_record(Record_Type type,
                       "Record payload exceeds the negotiated record size limit");
    }
 
-   // RFC 8446 5.1
+   // RFC 9846 5.1
    //    The length MUST NOT exceed 2^14 bytes.
    //
    // We deliberately do not check against record_payload_size_limit() here,
@@ -462,8 +462,6 @@ uint16_t DTLS_Record_Layer::record_payload_size_limit(const Policy& policy,
          return DTLS_HEADER_SIZE;
       } else {
          constexpr size_t content_type_length = 1;
-         // This assumes no padding is needed for the cipher, so for CCM we lose a
-         // few bytes of the maximum possible size limit.
          const size_t tag_length = cs->encrypt_output_length(0);
          return UnifiedHeader_DTLS::expected_length(policy, std::nullopt /* TODO: support CID */) +
                 content_type_length + tag_length;

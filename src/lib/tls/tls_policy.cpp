@@ -555,15 +555,26 @@ std::optional<size_t> Policy::dtls_flight_timeout() const {
 
    const size_t max_timeout = dtls_maximum_timeout();
 
-   const auto saturating_add = [](size_t a, size_t b) {
-      return checked_add(a, b).value_or(std::numeric_limits<size_t>::max());
+   const auto saturating_add = [](std::optional<size_t> a, size_t b) -> std::optional<size_t> {
+      // TODO(C++23): use std::optional::transform
+      if(!a.has_value()) {
+         return std::nullopt;
+      }
+
+      // We need to avoid an overflow of a signed size_t, because this value may
+      // be used in a std::chrono::milliseconds which is signed internally.
+      if(const auto result = checked_add(a.value(), b); result < std::numeric_limits<ssize_t>::max()) {
+         return result;
+      } else {
+         return std::nullopt;
+      };
    };
 
    const auto next_timeout = [&](size_t current_timeout) {
       return (current_timeout > max_timeout / 2) ? max_timeout : 2 * current_timeout;
    };
 
-   size_t total = timeout;
+   std::optional<size_t> total = timeout;
    size_t retransmissions = 0;
 
    // Exponential backoff until the timeout hits the cap
