@@ -9,8 +9,6 @@
 #ifndef BOTAN_TLS_CHANNEL_IO_DTLS13_H_
 #define BOTAN_TLS_CHANNEL_IO_DTLS13_H_
 
-#include <botan/assert.h>
-#include <botan/tls_exceptn.h>
 #include <botan/internal/tls_channel_io.h>
 #include <botan/internal/tls_cipher_state.h>
 #include <botan/internal/tls_handshake_layer_dtls13.h>

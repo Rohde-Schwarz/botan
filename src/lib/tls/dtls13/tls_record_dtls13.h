@@ -17,7 +17,6 @@
 #include <botan/internal/tls_types_13.h>
 #include <botan/internal/tls_types_dtls13.h>
 #include <optional>
-#include <variant>
 
 namespace Botan {
 class BufferSlicer;

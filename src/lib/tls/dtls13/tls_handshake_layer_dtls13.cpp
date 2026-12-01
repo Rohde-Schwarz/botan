@@ -13,13 +13,10 @@
 #include <botan/tls_policy.h>
 #include <botan/internal/bit_ops.h>
 #include <botan/internal/buffer_slicer.h>
-#include <botan/internal/buffer_stuffer.h>
 #include <botan/internal/concat_util.h>
-#include <botan/internal/fmt.h>
 #include <botan/internal/loadstor.h>
 #include <botan/internal/scoped_cleanup.h>
 #include <botan/internal/stl_util.h>
-#include <botan/internal/tls_transcript_hash_13.h>
 
 namespace Botan::TLS {
 

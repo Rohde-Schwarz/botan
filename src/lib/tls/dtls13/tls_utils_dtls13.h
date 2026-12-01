@@ -10,8 +10,6 @@
 #define BOTAN_TLS_UTILS_DTLS_13_H_
 
 #include <botan/internal/tls_types_dtls13.h>
-#include <chrono>
-#include <optional>
 
 namespace Botan::TLS {
 

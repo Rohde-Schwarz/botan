@@ -13,17 +13,12 @@
 
 #include <botan/assert.h>
 #include <botan/tls_alert.h>
-#include <botan/tls_callbacks.h>
 #include <botan/tls_exceptn.h>
 #include <botan/tls_policy.h>
 #include <botan/tls_version.h>
 #include <botan/internal/buffer_slicer.h>
-#include <botan/internal/buffer_stuffer.h>
 #include <botan/internal/concat_util.h>
-#include <botan/internal/ct_utils.h>
-#include <botan/internal/fmt.h>
 #include <botan/internal/int_utils.h>
-#include <botan/internal/loadstor.h>
 #include <botan/internal/stl_util.h>
 #include <botan/internal/tls_cipher_state_dtls13.h>
 

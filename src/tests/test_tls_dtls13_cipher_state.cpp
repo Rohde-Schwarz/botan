@@ -15,7 +15,6 @@
 
    #include <botan/internal/buffer_slicer.h>
    #include <botan/internal/concat_util.h>
-   #include <botan/internal/tls_channel_impl_13.h>
    #include <botan/internal/tls_cipher_state.h>
    #include <botan/internal/tls_cipher_state_dtls13.h>
 

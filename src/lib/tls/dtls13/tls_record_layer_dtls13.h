@@ -9,9 +9,6 @@
 #ifndef BOTAN_TLS_RECORD_LAYER_DTLS13_H_
 #define BOTAN_TLS_RECORD_LAYER_DTLS13_H_
 
-#include <botan/concepts.h>
-#include <botan/strong_type.h>
-#include <botan/tls_version.h>
 #include <botan/internal/tls_ack_record_dtls13.h>
 #include <botan/internal/tls_record_dtls13.h>
 #include <botan/internal/tls_record_layer_13.h>

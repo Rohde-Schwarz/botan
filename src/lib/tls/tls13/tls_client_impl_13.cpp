@@ -15,8 +15,6 @@
 #include <botan/tls_messages_13.h>
 #include <botan/tls_policy.h>
 #include <botan/x509cert.h>
-#include <botan/internal/concat_util.h>
-#include <botan/internal/loadstor.h>
 #include <botan/internal/stl_util.h>
 #include <botan/internal/tls_channel_impl_13.h>
 #include <botan/internal/tls_channel_io.h>

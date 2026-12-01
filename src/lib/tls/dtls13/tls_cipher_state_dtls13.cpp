@@ -13,11 +13,9 @@
 #include <botan/mem_ops.h>
 #include <botan/stream_cipher.h>
 #include <botan/tls_exceptn.h>
-#include <botan/internal/ct_utils.h>
 #include <botan/internal/fmt.h>
 #include <botan/internal/int_utils.h>
 #include <botan/internal/loadstor.h>
-#include <botan/internal/stl_util.h>
 #include <botan/internal/tls_utils_dtls13.h>
 
 namespace Botan::TLS {

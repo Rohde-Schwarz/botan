@@ -14,7 +14,6 @@
 
    #include <botan/internal/buffer_slicer.h>
    #include <botan/internal/concat_util.h>
-   #include <botan/internal/stl_util.h>
    #include <botan/internal/tls_cipher_state.h>
    #include <botan/internal/tls_cipher_state_dtls13.h>
    #include <botan/internal/tls_record_dtls13.h>
@@ -244,23 +243,23 @@ std::vector<Test::Result> read_clienthello_record() {
                }
             }),
 
-      CHECK("records from a partially invalid datagram are dropped entirely",
-            [&](Test::Result& result) {
-               // Records are committed to the read buffer only once the
-               // entire datagram was parsed successfully
-               TLS::DTLS_Record_Layer rl_out{*policy};
-               TLS::DTLS_Record_Layer rl_in{*policy};
+      CHECK(
+         "records from a partially invalid datagram are dropped entirely",
+         [&](Test::Result& result) {
+            // Records are committed to the read buffer only once the
+            // entire datagram was parsed successfully
+            TLS::DTLS_Record_Layer rl_out{*policy};
+            TLS::DTLS_Record_Layer rl_in{*policy};
 
-               const auto valid_record = prepare_handshake_record(rl_out, *policy, Botan::hex_decode("deadbeef"));
+            const auto valid_record = prepare_handshake_record(rl_out, *policy, Botan::hex_decode("deadbeef"));
 
-               // A truncated record header trails the valid record, rendering
-               // the entire datagram syntactically invalid.
-               const auto datagram =
-                  Botan::concat<std::vector<uint8_t>>(valid_record, std::array<uint8_t, 2>{0x16, 0xFE});
-               result.test_is_false("partially invalid datagram is discarded", rl_in.copy_data(datagram, false));
-               result.test_is_true("valid record was not committed either",
-                                   std::holds_alternative<TLS::BytesNeeded>(rl_in.next_record()));
-            }),
+            // A truncated record header trails the valid record, rendering
+            // the entire datagram syntactically invalid.
+            const auto datagram = Botan::concat<std::vector<uint8_t>>(valid_record, std::array<uint8_t, 2>{0x16, 0xFE});
+            result.test_is_false("partially invalid datagram is discarded", rl_in.copy_data(datagram, false));
+            result.test_is_true("valid record was not committed either",
+                                std::holds_alternative<TLS::BytesNeeded>(rl_in.next_record()));
+         }),
    };
 }
 
