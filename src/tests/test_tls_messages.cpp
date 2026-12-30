@@ -35,6 +35,7 @@
 
    #if defined(BOTAN_HAS_TLS_13)
       #include "test_rng.h"
+      #include <botan/hash.h>
       #include <botan/tls_extensions_13.h>
       #include <botan/tls_messages_13.h>
    #endif
@@ -815,6 +816,132 @@ class TLS_Extension_Parsing_Test final : public Text_Based_Test {
 };
 
 BOTAN_REGISTER_TEST("tls_extensions", "tls_extensions_parsing", TLS_Extension_Parsing_Test);
+
+Test::Result test_tls13_client_hello_fingerprint() {
+   Test::Result result("TLS 1.3 ClientHello fingerprint extension order");
+
+   /*
+    * A Client Hello from RFC 8448's "Middlebox Compatibility Mode" trace,
+    * without its handshake message header.
+    */
+   const auto client_hello_bytes = Botan::hex_decode(
+      /* 01 00 00 dc - handshake message header */
+      "03 03 4e 64 0a 3f 2c 27 38 f0 9c 94 18 bd 78 ed cc d7 55 9d"
+      "05 31 19 92 76 d4 d9 2a 0e 9e e9 d7 7d 09 20 a8 0c 16 55 81"
+      "a8 e0 d0 6c 00 18 d5 4d 3a 06 dd 32 cf d4 05 1e b0 26 fa d3"
+      "fd 0b a9 92 69 e6 ef 00 06 13 01 13 03 13 02 01 00 00 8d 00"
+      "00 00 0b 00 09 00 00 06 73 65 72 76 65 72 ff 01 00 01 00 00"
+      "0a 00 14 00 12 00 1d 00 17 00 18 00 19 01 00 01 01 01 02 01"
+      "03 01 04 00 33 00 26 00 24 00 1d 00 20 8e 72 92 cf 30 56 db"
+      "b0 d2 5f cb e5 5c 10 7d c9 bb f8 3d d9 70 8f 39 20 3b a3 41"
+      "24 9a 7d 9b 63 00 2b 00 03 02 03 04 00 0d 00 20 00 1e 04 03"
+      "05 03 06 03 02 03 08 04 08 05 08 06 04 01 05 01 06 01 02 01"
+      "04 02 05 02 06 02 02 02 00 2d 00 02 01 01 00 1c 00 02 40 01");
+
+   // Parse the marshalled ClientHello into the Client_Hello_13 structure.
+   const auto ch1 = std::get<Botan::TLS::Client_Hello_13>(
+      Botan::TLS::Client_Hello_13::parse(client_hello_bytes, Botan::TLS::TLS_Flavor::TLS));
+
+   auto sha256 = Botan::HashFunction::create_or_throw("SHA-256");
+   const auto fingerprint_before = ch1.stateless_cookie_fingerprint(*sha256, false);
+
+   // Reorder the ClientHello's extensions with the actual API: round-trip the
+   // extension block through Extensions::deserialize()/reorder()/serialize(),
+   // moving the supported_groups extension to the end.
+   const auto serialized_extensions = ch1.extensions().serialize(Botan::TLS::Connection_Side::Client);
+
+   const auto load_extensions = [&] {
+      Botan::TLS::Extensions extensions;
+      Botan::TLS::TLS_Data_Reader reader("extensions", serialized_extensions);
+      extensions.deserialize(reader, Botan::TLS::Connection_Side::Client, Botan::TLS::Handshake_Type::ClientHello);
+      return extensions;
+   };
+
+   // The extensions are the final field of the ClientHello; a modified block
+   // replaces the original in place.
+   const auto client_hello_with = [&](const Botan::TLS::Extensions& exts) {
+      const auto block = exts.serialize(Botan::TLS::Connection_Side::Client);
+      auto ch_bytes = client_hello_bytes;
+      ch_bytes.resize(ch_bytes.size() - serialized_extensions.size());
+      ch_bytes.insert(ch_bytes.end(), block.begin(), block.end());
+      return std::get<Botan::TLS::Client_Hello_13>(
+         Botan::TLS::Client_Hello_13::parse(ch_bytes, Botan::TLS::TLS_Flavor::TLS));
+   };
+
+   auto reordered = load_extensions();
+   reordered.reorder(std::array{Botan::TLS::Extension_Code::SupportedGroups});
+   result.test_bin_ne("the reordered extensions differ",
+                      reordered.serialize(Botan::TLS::Connection_Side::Client),
+                      serialized_extensions);
+   result.test_bin_eq("the fingerprint ignores the extension order",
+                      client_hello_with(reordered).stateless_cookie_fingerprint(*sha256, false),
+                      fingerprint_before);
+
+   // The key_share extension is covered by the fingerprint unless the
+   // HelloRetryRequest requested a new key share.
+   const Botan::TLS::Text_Policy key_share_policy("key_exchange_groups_to_offer = x25519");
+
+   class Nop_Callbacks final : public Botan::TLS::Callbacks {
+      public:
+         void tls_emit_data(std::span<const uint8_t> /*data*/) override {}
+
+         void tls_record_received(uint64_t /*seq*/, std::span<const uint8_t> /*data*/) override {}
+
+         void tls_alert(Botan::TLS::Alert /*alert*/) override {}
+   };
+
+   auto nop_callbacks = std::make_shared<Nop_Callbacks>();
+   auto rng = Test::new_shared_rng("tls_client_hello_fingerprint");
+
+   auto replaced_key_share = load_extensions();
+   replaced_key_share.remove_extension(Botan::TLS::Extension_Code::KeyShare);
+   replaced_key_share.add(
+      new Botan::TLS::Key_Share(key_share_policy, *nop_callbacks, *rng));  // NOLINT(*-owning-memory)
+   const auto& changed_key_share_ch = client_hello_with(replaced_key_share);
+   result.test_bin_ne("altering the key_share invalidates the fingerprint when it is covered",
+                      changed_key_share_ch.stateless_cookie_fingerprint(*sha256, false),
+                      fingerprint_before);
+   result.test_bin_eq("altering the key_share does not invalidate the fingerprint when it is exempt",
+                      changed_key_share_ch.stateless_cookie_fingerprint(*sha256, true),
+                      ch1.stateless_cookie_fingerprint(*sha256, true));
+
+   const std::vector<std::pair<std::string, size_t>> covered_fields = {
+      {"random", 2},
+      {"session ID", 40},
+      {"cipher suites", 69},
+   };
+
+   for(const auto& [field, offset] : covered_fields) {
+      auto mutated = client_hello_bytes;
+      mutated[offset] ^= 0x01;
+
+      const auto mutated_ch = std::get<Botan::TLS::Client_Hello_13>(
+         Botan::TLS::Client_Hello_13::parse(mutated, Botan::TLS::TLS_Flavor::TLS));
+
+      result.test_bin_ne("altering the " + field + " invalidates the fingerprint",
+                         mutated_ch.stateless_cookie_fingerprint(*sha256, false),
+                         fingerprint_before);
+   }
+
+   // Altering the legacy version (0x0303 -> 0x0304) or the compression method
+   // (NULL -> something else) does not just invalidate the fingerprint but
+   // makes the ClientHello invalid altogether.
+   auto mutated_version = client_hello_bytes;
+   mutated_version[1] = 0x04;
+   result.test_throws<Botan::TLS::TLS_Exception>("altering the legacy version invalidates the ClientHello", [&] {
+      Botan::TLS::Client_Hello_13::parse(mutated_version, Botan::TLS::TLS_Flavor::TLS);
+   });
+
+   auto mutated_compression = client_hello_bytes;
+   mutated_compression[76] ^= 0x01;
+   result.test_throws<Botan::TLS::TLS_Exception>("altering the compression method invalidates the ClientHello", [&] {
+      Botan::TLS::Client_Hello_13::parse(mutated_compression, Botan::TLS::TLS_Flavor::TLS);
+   });
+
+   return result;
+}
+
+BOTAN_REGISTER_TEST_FN("tls", "tls_client_hello_fingerprint", test_tls13_client_hello_fingerprint);
 
 class TLS_13_Message_Parsing_Test final : public Text_Based_Test {
    public:

@@ -62,6 +62,10 @@ bool TLS::Callbacks::tls_dtls_peer_restarted(std::vector<uint8_t> /*unused*/) { 
    return true;
 }
 
+bool TLS::Callbacks::tls_stateless_hello_retry_request_emitted() {
+   return false;
+}
+
 std::string TLS::Callbacks::tls_peer_network_identity() {
    return "";
 }

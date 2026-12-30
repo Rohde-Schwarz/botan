@@ -198,15 +198,27 @@ class BOTAN_TEST_API Handshake_State_13 : public Internal::Handshake_State_13_Ba
       }
 };
 
+class Server_Handshake_State_13 : public Handshake_State_13<Connection_Side::Server,
+                                                            Server_Handshake_13_Message,
+                                                            Client_Handshake_13_Message,
+                                                            Client_Post_Handshake_13_Message> {
+   public:
+      using Handshake_State_13::Handshake_State_13;
+
+      /**
+       * Restores a Hello Retry Request that was reconstructed from a verified
+       * stateless cookie, allowing a server instance without any per-handshake
+       * state to handle a cookie-bearing second Client Hello as if it had
+       * issued the Hello Retry Request itself.
+       */
+      const Hello_Retry_Request& restore(Hello_Retry_Request hrr) { return store(std::move(hrr), false); }
+};
+
 using Client_Handshake_State_13 = Handshake_State_13<Connection_Side::Client,
                                                      Client_Handshake_13_Message,
                                                      Server_Handshake_13_Message,
                                                      Server_Post_Handshake_13_Message>;
 
-using Server_Handshake_State_13 = Handshake_State_13<Connection_Side::Server,
-                                                     Server_Handshake_13_Message,
-                                                     Client_Handshake_13_Message,
-                                                     Client_Post_Handshake_13_Message>;
 }  // namespace Botan::TLS
 
 #endif

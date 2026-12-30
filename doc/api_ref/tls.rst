@@ -203,7 +203,35 @@ additional information about the connection.
 
      Optional. Return a string that identifies the peer in some unique way
      (for example, by formatting the remote IP and port into a string).
-     This is currently used to bind DTLS cookies to the network identity.
+     This is currently used to bind DTLS cookies to the network identity, and
+     optionally the stateless cookies of TLS 1.3 servers (see
+     ``server_require_cookie_exchange``).
+
+     DTLS servers must return a non-empty value here; the default empty
+     implementation will cause cookie verification to throw. For stream TLS,
+     returning an empty string is explicitly allowed; the cookie is then not
+     bound to any network identity.
+
+ .. cpp:function:: bool tls_stateless_hello_retry_request_emitted()
+
+     Optional. Called on a TLS 1.3 server right after it emitted a
+     HelloRetryRequest carrying a stateless cookie (i.e. when
+     ``server_require_cookie_exchange`` is enabled for TLS and the
+     HelloRetryRequest contains a "cookie" extension). The polarity matches
+     ``tls_dtls_peer_restarted``.
+
+     If this returns false (the default), the server instance stays alive and
+     handles the client's second ClientHello statefully as usual.
+
+     If this returns true, the server instance silently abandons itself: it is
+     closed (``is_closed`` reports true, ``is_active`` reports false), no alert
+     is sent to the peer, and any further input is ignored. To continue the
+     handshake statelessly, create a new ``TLS::Server`` for this peer and pass
+     it the client's second ClientHello flight (including a leading dummy
+     ChangeCipherSpec record, if the client sent one for middlebox
+     compatibility), exactly as if it had just arrived from the network. The
+     new server validates the echoed stateless cookie without keeping any
+     per-handshake state.
 
  .. cpp:function:: bool tls_dtls_peer_restarted(std::vector<uint8_t> client_hello_record)
 
@@ -1280,10 +1308,10 @@ policy settings from a file.
      must have sufficiently synchronized clocks, or they will reject each
      others cookies.
 
-     If ``std::nullopt``, cookies have no expiration but instead are valid
-     until the cookie secret is rotated.
+    If ``std::nullopt``, cookies have no expiration but instead are valid
+    until the cookie secret is rotated.
 
-     Default: 60 seconds
+    Default: 60 seconds
 
  .. cpp:function:: bool server_require_cookie_exchange(TLS_Flavor flavor) const
 
@@ -1302,7 +1330,23 @@ policy settings from a file.
 
      For TLS 1.3 (stream-based) it enables support for stateless
      HelloRetryRequests based on a cookie. This is opt-in for TLS: a server
-     that enables it must at least provide a cookie secret.
+     that enables it must at least provide a cookie secret. The secret is
+     queried freshly for every HelloRetryRequest and second ClientHello, so
+     applications may rotate it over time; cookies issued under a previous
+     secret are then rejected. Optionally,
+     ``Callbacks::tls_peer_network_identity`` may return a non-empty string to
+     additionally bind the cookie to the peer's network identity.
+
+     When this is enabled on a TLS 1.3 server, the server operates in a
+     stateless fashion for the ClientHello exchange: after emitting a
+     cookie-bearing HelloRetryRequest, the server instance shuts itself down
+     (unless ``Callbacks::tls_stateless_hello_retry_request_emitted`` keeps it
+     alive) and the application is expected to serve the client's second
+     ClientHello with a freshly created ``TLS::Server``. Because the second
+     ClientHello is verified against a reconstruction of the original
+     HelloRetryRequest, custom HelloRetryRequest extensions added via
+     ``Callbacks::tls_modify_extensions`` are not supported in this mode; the
+     callback is not invoked for stateless HelloRetryRequests.
 
      Default: true for DTLS, false for TLS
 

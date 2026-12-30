@@ -239,6 +239,34 @@ class BOTAN_PUBLIC_API(2, 0) Callbacks /* NOLINT(*-special-member-functions) */ 
       virtual bool tls_dtls_peer_restarted(std::vector<uint8_t> client_hello_record);
 
       /**
+       * Optional callback: Called after a TLS 1.3 server emitted a
+       * HelloRetryRequest carrying a stateless cookie (i.e. when
+       * `TLS::Policy::server_require_cookie_exchange()` is enabled for TLS and
+       * the HelloRetryRequest contains a "cookie" extension).
+       *
+       * The polarity matches `tls_dtls_peer_restarted()`:
+       *
+       * If this returns false (the default), the server instance stays alive
+       * and functional, and continues to handle the client's second
+       * ClientHello statefully as usual.
+       *
+       * If this returns true, the server instance silently abandons itself:
+       * it is closed (`is_closed()` reports true, `is_active()` reports
+       * false), no alert is sent to the peer, and any further input is
+       * ignored. To continue the handshake statelessly, create a new
+       * `TLS::Server` for this peer and pass it the client's second
+       * ClientHello flight (including a leading dummy ChangeCipherSpec, if
+       * the client sent one for middlebox compatibility), exactly as if it
+       * had just arrived from the network. The new server validates the
+       * echoed stateless cookie without keeping any per-handshake state.
+       *
+       * Default implementation does nothing and returns false.
+       *
+       * @return true to abandon this server instance now, false to keep it
+       */
+      virtual bool tls_stateless_hello_retry_request_emitted();
+
+      /**
        * Optional callback: Resumption information was received/established
        *
        * TLS 1.3 calls this when we sent or received a TLS 1.3 session ticket at
@@ -732,6 +760,11 @@ class BOTAN_PUBLIC_API(2, 0) Callbacks /* NOLINT(*-special-member-functions) */ 
        * (RFC 6347 4.2.1 / RFC 9147 11: "the cookie MUST depend on the client's
        * address"). DTLS servers MUST override this to return a non-empty value;
        * the default empty implementation will cause cookie verification to throw.
+       *
+       * For stream TLS, this is used (optionally) to bind the stateless
+       * HelloRetryRequest cookie of TLS 1.3 to the peer's network identity.
+       * Here returning an empty string is explicitly allowed; the cookie is
+       * then not bound to any network identity.
        */
       virtual std::string tls_peer_network_identity();
 

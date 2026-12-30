@@ -19,6 +19,7 @@
 namespace Botan {
 
 enum class Usage_Type : uint8_t;
+class HashFunction;
 class X509_Certificate;
 
 }  // namespace Botan
@@ -27,6 +28,7 @@ namespace Botan::TLS {
 
 class Transcript_Hash_State;
 class Client_Hello_12;
+class Stateless_Hello_Retry_Cookie;
 
 class BOTAN_UNSTABLE_API Client_Hello_13 final : public Client_Hello {
    public:
@@ -67,6 +69,19 @@ class BOTAN_UNSTABLE_API Client_Hello_13 final : public Client_Hello {
       * @param hrr    Hello Retry Request that was sent to the peer
       */
       void validate_updates(const Client_Hello_13& new_ch, const Hello_Retry_Request& hrr) const;
+
+      /**
+      * Computes a SHA-256 fingerprint over all fields of this Client Hello
+      * that must not change between the initial and the updated Client Hello
+      * (see RFC 9846 4.2.2). This is used to bind a stateless HelloRetryRequest
+      * cookie to the initial Client Hello, allowing the server to verify the
+      * second Client Hello's immutability without keeping any handshake state.
+      *
+      * @param hrr_has_key_share whether the HelloRetryRequest carried a
+      *                          "key_share" extension (in which case the
+      *                          client may replace its offered key shares)
+      */
+      std::vector<uint8_t> stateless_cookie_fingerprint(HashFunction& hash, bool hrr_has_key_share) const;
 
    private:
       explicit Client_Hello_13(std::unique_ptr<Client_Hello_Internal> data);
@@ -192,6 +207,7 @@ class BOTAN_UNSTABLE_API Hello_Retry_Request final : public Server_Hello_13 {
                           const Session_ID& session_id,
                           uint16_t ciphersuite,
                           std::optional<Named_Group> requested_key_share_group,
+                          std::optional<std::vector<uint8_t>> stateless_cookie,
                           Transcript_Hash initial_client_hello_hash);
 
    protected:
@@ -204,20 +220,41 @@ class BOTAN_UNSTABLE_API Hello_Retry_Request final : public Server_Hello_13 {
       Hello_Retry_Request(std::unique_ptr<Server_Hello_Internal> data, TLS_Flavor flavor);
 
       /**
-      * Stateful HelloRetryRequest that requests a new key share from the client
-      * and/or carries a DTLS 1.3 cookie. The application's
-      * tls_modify_extensions() callback is invoked, hence the resulting message
-      * may still carry custom extensions.
+      * Stateful HelloRetryRequest that requests a new key share from the
+      * client. This message won't carry a cookie and does not support stateless
+      * operation.
       */
       Hello_Retry_Request(const Client_Hello_13& ch,
                           const Negotiated_Cipher_Parameters& params,
                           Transcript_Hash initial_client_hello_hash,
-                          const Policy& policy,
-                          Credentials_Manager& credentials_manager,
                           Callbacks& cb,
                           TLS_Flavor flavor);
 
    public:
+      /**
+      * Create a HelloRetryRequest that passes the early handshake state back to
+      * the client using a cryptographically authenticated cookie.
+      *
+      * Note that `TLS::Callbacks::tls_modify_extensions()` is deliberately not
+      * invoked for such stateless HelloRetryRequests: custom HelloRetryRequest
+      * extensions are unsupported in stateless mode.
+      */
+      static Hello_Retry_Request create_stateless(const Client_Hello_13& ch,
+                                                  const Negotiated_Cipher_Parameters& params,
+                                                  Transcript_Hash initial_client_hello_hash,
+                                                  Credentials_Manager& credentials_manager,
+                                                  Callbacks& cb,
+                                                  TLS_Flavor flavor,
+                                                  std::span<const uint8_t> association = {});
+
+      /**
+      * Reconstruct a HelloRetryRequest from a verified stateless cookie. The
+      * reconstruction is byte-exact with the original message, allowing the
+      * receiving server instance to recreate the transcript hash as if it had
+      * issued the HelloRetryRequest itself.
+      */
+      static Hello_Retry_Request reconstruct(const Stateless_Hello_Retry_Cookie& cookie, const Session_ID& session_id);
+
       Handshake_Type type() const override { return Handshake_Type::HelloRetryRequest; }
 
       Handshake_Type wire_type() const override { return Handshake_Type::ServerHello; }

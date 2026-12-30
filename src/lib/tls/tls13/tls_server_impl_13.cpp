@@ -2,6 +2,7 @@
 * TLS Server - implementation for TLS 1.3
 * (C) 2022 Jack Lloyd
 *     2022 René Meusel - Rohde & Schwarz Cybersecurity
+*     2026 René Meusel - Rohde & Schwarz Networks and Cybersecurity GmbH
 *
 * Botan is released under the Simplified BSD License (see license.txt)
 */
@@ -19,6 +20,7 @@
 #include <botan/internal/stl_util.h>
 #include <botan/internal/tls_channel_io.h>
 #include <botan/internal/tls_cipher_state.h>
+#include <botan/internal/tls_cookie_13.h>
 
 namespace Botan::TLS {
 
@@ -224,11 +226,30 @@ void Server_Impl_13::process_post_handshake_msg(Post_Handshake_Message_13 messag
 }
 
 void Server_Impl_13::process_dummy_change_cipher_spec() {
-   // RFC 8446 5.
+   const bool is_new_stateless_server = m_handshake && !m_handshake->state.has_client_hello() &&
+                                        !m_handshake->state.has_client_finished() && !is_datagram() &&
+                                        policy().server_require_cookie_exchange(m_flavor);
+
+   // RFC 9846 4.3.2
+   //    When a server is operating statelessly, it may receive an unprotected
+   //    record of type change_cipher_spec between the first and second
+   //    ClientHello. Since the server is not storing any state, this will
+   //    appear as if it were the first message to be received. Servers
+   //    operating statelessly MUST ignore these records.
+   //
+   // This applies to each such record; the client may send more than one
+   // dummy Change Cipher Spec before its second ClientHello. The flag is
+   // kept to retrospectively reject a subsequent ClientHello that is either
+   // a legacy one or does not carry the expected stateless cookie.
+   if(is_new_stateless_server) {
+      m_handshake->received_leading_ccs = true;
+   }
+
+   // RFC 9846 5.
    //    If an implementation detects a change_cipher_spec record received before
    //    the first ClientHello message or after the peer's Finished message, it MUST be
    //    treated as an unexpected record type [("unexpected_message" alert)].
-   if(!m_handshake || !m_handshake->state.has_client_hello() || m_handshake->state.has_client_finished()) {
+   else if(!m_handshake || !m_handshake->state.has_client_hello() || m_handshake->state.has_client_finished()) {
       throw TLS_Exception(Alert::UnexpectedMessage, "Received an unexpected dummy Change Cipher Spec");
    }
 
@@ -566,9 +587,24 @@ void Server_Impl_13::handle_reply_to_client_hello(Hello_Retry_Request hello_retr
    // ClientHello, essentially a single-message flight.
    send_flight(flight.commit(), Expected_Response::Flight);
 
-   m_transcript_hash->respawn_after_hello_retry_request(m_handshake->state.hello_retry_request());
-
-   m_handshake->transitions.set_expected_next(Handshake_Type::ClientHello);
+   // RFC 9147 5.1
+   //    The HelloRetryRequest message contains a stateless cookie [...]. This
+   //    mechanism forces the attacker/client to be able to receive the cookie,
+   //    which makes DoS attacks with spoofed IP addresses difficult.
+   //
+   // A TLS 1.3 server that just emitted a HelloRetryRequest carrying a
+   // stateless cookie may abandon itself to serve the client's second
+   // ClientHello with a brand-new server instance, keeping no per-handshake
+   // state. The application decides via the callback's return value.
+   const bool stateless_operation = policy().server_require_cookie_exchange(m_flavor) &&
+                                    m_handshake->state.hello_retry_request().extensions().has<Cookie>() &&
+                                    callbacks().tls_stateless_hello_retry_request_emitted();
+   if(stateless_operation) {
+      shutdown();
+   } else {
+      m_transcript_hash->respawn_after_hello_retry_request(m_handshake->state.hello_retry_request());
+      m_handshake->transitions.set_expected_next(Handshake_Type::ClientHello);
+   }
 }
 
 void Server_Impl_13::handle(const Client_Hello_12_Shim& ch) {
@@ -576,6 +612,12 @@ void Server_Impl_13::handle(const Client_Hello_12_Shim& ch) {
    // the TLS 1.2 server implementation.
    BOTAN_UNUSED(ch);
    BOTAN_ASSERT_NONNULL(m_handshake);
+
+   // A dummy ChangeCipherSpec that preceded a (cookie-bearing) second
+   // ClientHello marks this flight as TLS 1.3-only. It must not downgrade.
+   if(m_handshake->received_leading_ccs) {
+      throw TLS_Exception(Alert::UnexpectedMessage, "Received a legacy Client Hello after a dummy Change Cipher Spec");
+   }
 
    // After we sent a Hello Retry Request we must not accept a downgrade.
    if(m_handshake->state.has_hello_retry_request()) {
@@ -605,8 +647,6 @@ void Server_Impl_13::handle(const Client_Hello_13& client_hello) {
 
    const auto& exts = client_hello.extensions();
 
-   const bool is_initial_client_hello = !m_handshake->state.has_hello_retry_request();
-
    // We received a TLS 1.3 ClientHello. Now, we can be sure that our peer uses
    // TLS 1.3. Note that for DTLS, we don't have to explicitly clear our resend
    // buffer like on the client side, because the server never sends any flights
@@ -616,18 +656,45 @@ void Server_Impl_13::handle(const Client_Hello_13& client_hello) {
    // The ClientHello is the final message of this single-message flight.
    m_channel_io->notify_received_complete_flight(Expected_Response::Flight);
 
-   if(is_initial_client_hello) {
+   bool restored_from_stateless_cookie = false;
+
+   if(!m_handshake->state.has_hello_retry_request()) {
       const auto preferred_version = client_hello.highest_supported_version(policy());
       if(!preferred_version) {
          throw TLS_Exception(Alert::ProtocolVersion, "No shared TLS version");
       }
 
-      // RFC 8446 4.2.2
-      //   Clients MUST NOT use cookies in their initial ClientHello in subsequent
-      //   connections.
       if(exts.has<Cookie>()) {
-         throw TLS_Exception(Alert::IllegalParameter, "Received a Cookie in the initial client hello");
+         // RFC 9846 4.3.2
+         //   Clients MUST NOT use cookies in their initial ClientHello in subsequent
+         //   connections.
+         if(!policy().server_require_cookie_exchange(m_flavor)) {
+            throw TLS_Exception(Alert::IllegalParameter, "Received a Cookie in the initial client hello");
+         }
+
+         // This server instance did not issue any HelloRetryRequest, so the
+         // cookie must stem from a statelessly handled HelloRetryRequest of an
+         // earlier server instance. Verify it and restore the handshake state
+         // it conveys.
+         restore_from_stateless_cookie(client_hello);
+         BOTAN_DEBUG_ASSERT(m_handshake->state.has_hello_retry_request());
+         restored_from_stateless_cookie = true;  // don't re-check the cookie below
       }
+   }
+
+   // RFC 9846 4.3.2
+   //    When a server is operating statelessly, it may receive an unprotected
+   //    record of type change_cipher_spec between the first and second
+   //    ClientHello. Since the server is not storing any state, this will
+   //    appear as if it were the first message to be received.
+   //
+   // If we received a dummy Change Cipher Spec before the initial ClientHello
+   // which then did not carry a stateless cookie, we must retrospectively treat
+   // it as an unexpected message.
+   if(m_handshake->received_leading_ccs && !m_handshake->state.has_hello_retry_request()) {
+      throw TLS_Exception(
+         Alert::UnexpectedMessage,
+         "Received a leading dummy Change Cipher Spec followed by a ClientHello without a stateless cookie");
    }
 
    // TODO: Implement support for PSK. For now, we ignore any such extensions
@@ -651,7 +718,7 @@ void Server_Impl_13::handle(const Client_Hello_13& client_hello) {
    // This was validated before in the Client_Hello_13 constructor.
    BOTAN_ASSERT_NOMSG(exts.has<Key_Share>());
 
-   if(!is_initial_client_hello) {
+   if(m_handshake->state.has_hello_retry_request()) {
       // RFC 9846 4.2.2
       //    The client will also send a ClientHello when the server has
       //    responded to its ClientHello with a HelloRetryRequest. In that case,
@@ -697,6 +764,26 @@ void Server_Impl_13::handle(const Client_Hello_13& client_hello) {
             throw TLS_Exception(Alert::IllegalParameter,
                                 "The second ClientHello did not contain the matching cookie from HelloRetryRequest");
          }
+
+         // RFC 9147 5.1
+         //    The HelloRetryRequest message contains a stateless cookie [...].
+         //    [...] the server can verify the cookie without having kept
+         //    anything.
+         //
+         // Beyond the byte-equality with the cookie we sent, a stateless cookie
+         // must also verify cryptographically. Though, if the server restored
+         // its state from this cookie (i.e. 'stateless mode'), it has verified
+         // the cookie already.
+         if(!restored_from_stateless_cookie && policy().server_require_cookie_exchange(m_flavor) &&
+            !Stateless_Hello_Retry_Cookie::verify(client_hello,
+                                                  callbacks().tls_peer_network_identity(),
+                                                  credentials_manager().cookie_secret(),
+                                                  callbacks().tls_current_timestamp(),
+                                                  policy().cookie_lifetime(),
+                                                  m_flavor)) {
+            throw TLS_Exception(Alert::IllegalParameter,
+                                "The stateless cookie in the second ClientHello did not verify");
+         }
       }
    }
 
@@ -720,6 +807,46 @@ void Server_Impl_13::handle(const Client_Hello_13& client_hello) {
                                       policy(),
                                       callbacks(),
                                       m_flavor));
+}
+
+void Server_Impl_13::restore_from_stateless_cookie(const Client_Hello_13& client_hello) {
+   BOTAN_STATE_CHECK(m_transcript_hash.has_value());
+
+   const auto& exts = client_hello.extensions();
+
+   const auto secret = credentials_manager().cookie_secret();
+   BOTAN_STATE_CHECK_MSG(!secret.empty(),
+                         "ClientHello with a stateless cookie received, but no cookie secret is provided.");
+
+   const std::string client_identity = callbacks().tls_peer_network_identity();
+   if(is_datagram() && client_identity.empty()) {
+      // RFC 9147 Section 11
+      //    Some key properties required of the cookie for the cookie-exchange
+      //    mechanism to be functional [...]:
+      //     - The cookie MUST depend on the client's address.
+      throw Invalid_State("Since Botan 3.13 DTLS server requires tls_peer_network_identity() return a non-empty value");
+   }
+
+   const auto cookie = Stateless_Hello_Retry_Cookie::parse_and_verify(
+      client_hello, client_identity, secret, callbacks().tls_current_timestamp(), policy().cookie_lifetime(), m_flavor);
+
+   // RFC 9846 4.2.2
+   //    Early data is not permitted after a HelloRetryRequest.
+   if(exts.has<EarlyDataIndication>()) {
+      throw TLS_Exception(Alert::IllegalParameter, "Updated Client Hello indicates early data");
+   }
+
+   // The cookie pins the ciphersuite chosen by the original server instance.
+   // The client's second ClientHello must still offer it, and it must still be
+   // acceptable to our policy.
+   if(!value_exists(policy().ciphersuite_list(m_flavor.tls_13_version()), cookie.ciphersuite()) ||
+      !client_hello.offered_suite(cookie.ciphersuite())) {
+      throw TLS_Exception(Alert::IllegalParameter, "The ciphersuite of the stateless cookie was not accepted");
+   }
+
+   // Reconstruct the HelloRetryRequest and the transcript hash from the cookie.
+   m_transcript_hash->respawn_after_stateless_hello_retry_request(
+      m_handshake->state.restore(Hello_Retry_Request::reconstruct(cookie, client_hello.session_id())));
 }
 
 void Server_Impl_13::handle(const Certificate_13& certificate_msg) {

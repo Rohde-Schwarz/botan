@@ -16,8 +16,10 @@
    #include <botan/internal/concat_util.h>
    #include <botan/internal/loadstor.h>
    #include <botan/internal/stl_util.h>
+   #include <botan/internal/tls_cookie_13.h>
    #include <botan/internal/tls_transcript_hash_13.h>
    #include <botan/internal/tls_types_13.h>
+   #include <chrono>
 
 using namespace Botan::TLS;
 
@@ -118,6 +120,65 @@ std::vector<Test::Result> transcript_hash() {
 
    const auto sha256_full_ch_no_psk =
       Botan::hex_decode("4db255f30da09a407c841720be831a06a5aa9b3662a5f44267d37706b73c2b8c");
+
+   const auto cookie_secret = std::vector<uint8_t>(32, 0x5A);
+   const std::string network_identity = "test-peer";
+   const auto cookie_validation_time = std::chrono::system_clock::time_point(std::chrono::seconds(1767225600));
+
+   /*
+    * The second ClientHello (without its handshake message header) echoing a
+    * stateless cookie in a "cookie" extension, and the HelloRetryRequest that
+    * was reconstructed from the verified cookie. Both were rendered from the
+    * client_hello_no_psk above with a fixed set of cookie parameters: a
+    * secret of thirty-two 0x5A bytes, the client identity "test-peer", an
+    * issuance timestamp of 2026-01-01 00:00:00 UTC, and the ciphersuite
+    * TLS_AES_128_GCM_SHA256. The cookie therefore conveys the SHA-256 hash of
+    * the initial ClientHello (i.e. sha256_full_ch_no_psk). The trailing 92
+    * bytes of the second ClientHello make up its "cookie" extension.
+    */
+   const auto client_hello_with_cookie = Botan::hex_decode(
+      /* 01 00 01 1c - handshake message header */
+      "03 03 cb 34 ec b1 e7 81 63 ba 1c 38 c6 da cb 19 6a 6d ff a2"
+      "1a 8d 99 12 ec 18 a2 ef 62 83 02 4d ec e7 00 00 06 13 01 13"
+      "03 13 02 01 00 00 ed 00 00 00 0b 00 09 00 00 06 73 65 72 76"
+      "65 72 ff 01 00 01 00 00 0a 00 14 00 12 00 1d 00 17 00 18 00"
+      "19 01 00 01 01 01 02 01 03 01 04 00 23 00 00 00 33 00 26 00"
+      "24 00 1d 00 20 99 38 1d e5 60 e4 bd 43 d2 3d 8e 43 5a 7d ba"
+      "fe b3 c0 6e 51 c1 3c ae 4d 54 13 69 1e 52 9a af 2c 00 2b 00"
+      "03 02 03 04 00 0d 00 20 00 1e 04 03 05 03 06 03 02 03 08 04"
+      "08 05 08 06 04 01 05 01 06 01 02 01 04 02 05 02 06 02 02 02"
+      "00 2d 00 02 01 01 00 1c 00 02 40 01 00 2c 00 58 00 56 01 00"
+      "00 13 01 00 00 00 00 69 55 b9 00 00 00 00 00 00 00 00 00 20"
+      "4d b2 55 f3 0d a0 9a 40 7c 84 17 20 be 83 1a 06 a5 aa 9b 36"
+      "62 a5 f4 42 67 d3 77 06 b7 3c 2b 8c 26 80 9a dc 8e 54 38 fd"
+      "e4 99 1f 24 b6 9e 58 26 f0 1b c5 f1 38 f1 83 c9 8c 28 e8 08"
+      "70 9d 86 23");
+
+   const auto stateless_hello_retry_request = Botan::hex_decode(
+      /* 02 00 00 8a - handshake message header */
+      "03 03 cf 21 ad 74 e5 9a 61 11 be 1d 8c 02 1e 65 b8 91 c2 a2"
+      "11 16 7a bb 8c 5e 07 9e 09 e2 c8 a8 33 9c 00 13 01 00 00 62"
+      "00 2b 00 02 03 04 00 2c 00 58 00 56 01 00 00 13 01 00 00 00"
+      "00 69 55 b9 00 00 00 00 00 00 00 00 00 20 4d b2 55 f3 0d a0"
+      "9a 40 7c 84 17 20 be 83 1a 06 a5 aa 9b 36 62 a5 f4 42 67 d3"
+      "77 06 b7 3c 2b 8c 26 80 9a dc 8e 54 38 fd e4 99 1f 24 b6 9e"
+      "58 26 f0 1b c5 f1 38 f1 83 c9 8c 28 e8 08 70 9d 86 23");
+
+   /*
+    * Mimic the stateless server flow on the rendered data: verify the cookie
+    * in the second ClientHello (with the very parameters it was rendered
+    * with) and reconstruct the HelloRetryRequest from it. Note that only a
+    * HelloRetryRequest reconstructed from a verified cookie carries the
+    * initial ClientHello's hash; one parsed off the wire does not.
+    */
+   const auto reconstruct_stateless_hello_retry_request = [&]() -> Hello_Retry_Request {
+      const auto ch1 = std::get<Client_Hello_13>(Client_Hello_13::parse(client_hello_no_psk, TLS_Flavor::TLS));
+      const auto ch2 = std::get<Client_Hello_13>(Client_Hello_13::parse(client_hello_with_cookie, TLS_Flavor::TLS));
+
+      const auto cookie = Stateless_Hello_Retry_Cookie::parse_and_verify(
+         ch2, network_identity, cookie_secret, cookie_validation_time, std::nullopt, TLS_Flavor::TLS);
+      return Hello_Retry_Request::reconstruct(cookie, ch1.session_id());
+   };
 
    return {
       CHECK("trying to get 'previous' or 'current' with invalid state",
@@ -364,6 +425,96 @@ std::vector<Test::Result> transcript_hash() {
                                   h.current(),
                                   reference_hash({{Handshake_Type::ClientHello, Botan::hex_encode(client_hello_no_psk)},
                                                   {hrr.wire_type(), Botan::hex_encode(hrr.serialize())}}));
+            }),
+
+      CHECK("stateless recreation after hello retry request matches the stateful recreation",
+            [&](Test::Result& result) {
+               const auto ch1_hash =
+                  reference_hash({{Handshake_Type::ClientHello, Botan::hex_encode(client_hello_no_psk)}});
+
+               // A HelloRetryRequest that was reconstructed from a verified
+               // stateless cookie carries the hash of the initial ClientHello
+               // and is byte-exact with the rendered HelloRetryRequest.
+               const auto hrr = reconstruct_stateless_hello_retry_request();
+               result.test_bin_eq("reconstruction matches the rendered HelloRetryRequest",
+                                  hrr.serialize(),
+                                  stateless_hello_retry_request);
+
+               const auto [ch1_header, ch1_msg] = make_header_and_msg(Handshake_Type::ClientHello, client_hello_no_psk);
+               const auto [hrr_header, hrr_msg] = make_header_and_msg(hrr.wire_type(), stateless_hello_retry_request);
+               const auto [ch2_header, ch2_msg] = make_header_and_msg(Handshake_Type::ClientHello, psk_client_hello);
+
+               // The stateful reference: CH1 and the HelloRetryRequest are
+               // processed, then the transcript hash is respawned and CH2 is
+               // folded in.
+               Transcript_Hash_State stateful(TLS_Flavor::TLS);
+               stateful.update(ch1_header, ch1_msg);
+               stateful.update(hrr_header, hrr_msg);
+               stateful.set_algorithm("SHA-256");
+               const auto stateful_ch1_hash = stateful.previous();
+               stateful.respawn_after_hello_retry_request(hrr, stateful_ch1_hash);
+               stateful.update(ch2_header, ch2_msg);
+
+               // The stateless variant: the CH1 hash is conveyed in the cookie
+               // (and hence the reconstructed HelloRetryRequest), and a brand-new
+               // transcript state holds only the cookie-bearing second ClientHello.
+               Transcript_Hash_State stateless(TLS_Flavor::TLS);
+               stateless.update(ch2_header, ch2_msg);
+               stateless.respawn_after_stateless_hello_retry_request(hrr);
+
+               result.test_bin_eq("current hashes match", stateless.current(), stateful.current());
+               result.test_bin_eq("previous hashes match", stateless.previous(), stateful.previous());
+               result.test_bin_eq(
+                  "truncated hashes match (for PSK binder verification)", stateless.truncated(), stateful.truncated());
+
+               // Both transcript hashes follow RFC 8446 4.4.1
+               result.test_bin_eq("transcript hash matches RFC 8446 4.4.1",
+                                  stateless.current(),
+                                  reference_hash({{Handshake_Type::MessageHash, Botan::hex_encode(ch1_hash)},
+                                                  {hrr.wire_type(), Botan::hex_encode(stateless_hello_retry_request)},
+                                                  {Handshake_Type::ClientHello, Botan::hex_encode(psk_client_hello)}}));
+
+               // Feeding further messages keeps the states in lockstep
+               const auto [enc_exts_header, enc_exts_msg] =
+                  make_header_and_msg(Handshake_Type::EncryptedExtensions, "baadbeef");
+               stateful.update(enc_exts_header, enc_exts_msg);
+               stateless.update(enc_exts_header, enc_exts_msg);
+               result.test_bin_eq("states stay in lockstep", stateless.current(), stateful.current());
+               result.test_throws("truncated hash is cleared in both states", [&] { stateless.truncated(); });
+            }),
+
+      CHECK("stateless recreation validates its inputs",
+            [&](Test::Result& result) {
+               const auto hrr = reconstruct_stateless_hello_retry_request();
+
+               const auto [ch2_header, ch2_msg] = make_header_and_msg(Handshake_Type::ClientHello, psk_client_hello);
+
+               result.test_throws<Botan::Invalid_State>("no second ClientHello received", [&] {
+                  Transcript_Hash_State(TLS_Flavor::TLS).respawn_after_stateless_hello_retry_request(hrr);
+               });
+
+               result.test_throws<Botan::Invalid_State>("more than one message received", [&] {
+                  Transcript_Hash_State h(TLS_Flavor::TLS);
+                  h.update(ch2_header, ch2_msg);
+                  h.update(ch2_header, ch2_msg);
+                  h.respawn_after_stateless_hello_retry_request(hrr);
+               });
+
+               result.test_throws<Botan::Invalid_State>("respawn after the algorithm was set", [&] {
+                  Transcript_Hash_State h(TLS_Flavor::TLS, "SHA-256");
+                  h.update(ch2_header, ch2_msg);
+                  h.respawn_after_stateless_hello_retry_request(hrr);
+               });
+
+               // A HelloRetryRequest that does not carry the initial
+               // ClientHello hash (e.g. freshly parsed off the wire) cannot
+               // respawn a stateless transcript hash.
+               const auto wire_hrr = wire_hello_retry_request();
+               result.test_throws("respawn with a HelloRetryRequest without CH1 hash throws", [&] {
+                  Transcript_Hash_State h(TLS_Flavor::TLS);
+                  h.update(ch2_header, ch2_msg);
+                  h.respawn_after_stateless_hello_retry_request(wire_hrr);
+               });
             }),
    };
 }

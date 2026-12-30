@@ -63,6 +63,15 @@ class BOTAN_TEST_API Transcript_Hash_State {
                                              std::optional<std::span<const uint8_t>> initial_client_hello_hash = {});
 
       /**
+       * Reset the Transcript_Hash_State after receiving a ClientHello with a
+       * stateless cookie. The @p hello_retry_request must have been
+       * reconstructed from said stateless cookie. This respawn requires that
+       * the second ClientHello (carrying the cookie) has already been consumed
+       * via `update()`.
+       */
+      void respawn_after_stateless_hello_retry_request(const Hello_Retry_Request& hello_retry_request);
+
+      /**
        * returns the latest transcript hash
        * (given an algorithm was already specified and some data was provided to `update`)
        */

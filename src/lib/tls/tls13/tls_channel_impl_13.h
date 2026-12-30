@@ -177,13 +177,13 @@ class Channel_Impl_13 : public Channel_Impl {
       void process(const ChangeCipherSpec_Record& ccs_record);
       void process(const ApplicationData_Record& app_data_record);
 
+   protected:
       /**
        * Terminate the connection (on sending or receiving an error alert) and
        * clear secrets
        */
       void shutdown();
 
-   protected:
 #if defined(BOTAN_HAS_TLS_DOWNGRADE_SUPPORT)
       /**
        * Indicate that we have to expect a downgrade to TLS 1.2. In which case the current

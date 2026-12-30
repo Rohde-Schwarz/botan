@@ -80,6 +80,7 @@ class TLS_Policy_Unit_Tests final : public Test {
          results.push_back(test_group_availability_matches_key_generation(this->rng()));
          results.push_back(test_text_policy_lists());
          results.push_back(test_cert_chain_validation());
+         results.push_back(test_cookie_exchange_policies());
    #if defined(BOTAN_HAS_TLS_13_PQC) && defined(BOTAN_HAS_ML_KEM) && defined(BOTAN_HAS_X25519)
          results.push_back(test_hybrid_peer_key_acceptable(this->rng()));
    #endif
@@ -102,6 +103,70 @@ class TLS_Policy_Unit_Tests final : public Test {
 
          policy.set("ciphers", "AES-256/GCM ");
          result.test_sz_eq("trailing space is ignored", policy.allowed_ciphers().size(), 1);
+
+         return result;
+      }
+
+      static Test::Result test_cookie_exchange_policies() {
+         Test::Result result("TLS Policy cookie exchange");
+
+         using Botan::TLS::Text_Policy;
+         using Botan::TLS::TLS_Flavor;
+
+         // Defaults
+         Text_Policy default_policy("");
+         result.test_is_true("DTLS cookie exchange is enabled by default",
+                             default_policy.server_require_cookie_exchange(TLS_Flavor::DTLS));
+         result.test_is_false("TLS cookie exchange is disabled by default",
+                              default_policy.server_require_cookie_exchange(TLS_Flavor::TLS));
+         result.test_is_true("cookie lifetime defaults to 60 seconds",
+                             default_policy.cookie_lifetime() == std::chrono::seconds(60));
+
+         // Text_Policy overrides
+         Text_Policy policy(
+            "server_require_cookie_exchange = true\n"
+            "cookie_lifetime = 30\n");
+
+         result.test_is_true("cookie exchange can be enabled for TLS",
+                             policy.server_require_cookie_exchange(TLS_Flavor::TLS));
+         result.test_is_true("cookie exchange can be enabled for DTLS",
+                             policy.server_require_cookie_exchange(TLS_Flavor::DTLS));
+         result.test_is_true("cookie lifetime can be set", policy.cookie_lifetime() == std::chrono::seconds(30));
+
+         policy.set("server_require_cookie_exchange", "false");
+         result.test_is_false("cookie exchange can be disabled",
+                              policy.server_require_cookie_exchange(TLS_Flavor::DTLS));
+
+         policy.set("cookie_lifetime", "none");
+         result.test_is_true("cookie lifetime can be disabled", policy.cookie_lifetime() == std::nullopt);
+
+         policy.set("cookie_lifetime", "3600");
+         result.test_is_true("cookie lifetime can be set to an hour",
+                             policy.cookie_lifetime() == std::chrono::seconds(3600));
+
+         // The legacy key spelling is still honored as a fallback
+         Text_Policy legacy_policy("dtls_cookie_lifetime = 5");
+         result.test_is_true("legacy dtls_cookie_lifetime key is honored",
+                             legacy_policy.cookie_lifetime() == std::chrono::seconds(5));
+
+         legacy_policy.set("cookie_lifetime", "0");
+         result.test_is_true("explicit zero lifetime takes precedence over the legacy key",
+                             legacy_policy.cookie_lifetime() == std::chrono::seconds(0));
+
+         // Regression: Text_Policy subclasses that override only the deprecated
+         // dtls_cookie_lifetime() must still be honored via the new
+         // cookie_lifetime() API.
+         class Legacy_Policy final : public Text_Policy {
+            public:
+               Legacy_Policy() : Text_Policy("") {}
+
+               std::optional<std::chrono::seconds> dtls_cookie_lifetime() const override {
+                  return std::chrono::seconds(42);
+               }
+         };
+
+         result.test_is_true("deprecated dtls_cookie_lifetime() override is honored by cookie_lifetime()",
+                             Legacy_Policy().cookie_lifetime() == std::chrono::seconds(42));
 
          return result;
       }

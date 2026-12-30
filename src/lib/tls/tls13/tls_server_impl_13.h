@@ -63,6 +63,8 @@ class Server_Impl_13 final : public Channel_Impl_13 {
       void handle_reply_to_client_hello(Server_Hello_13 server_hello);
       void handle_reply_to_client_hello(Hello_Retry_Request hello_retry_request);
 
+      void restore_from_stateless_cookie(const Client_Hello_13& client_hello);
+
       bool compat_mode_ccs_requested() const override;
       void maybe_log_secret(std::string_view label, std::span<const uint8_t> secret) const override;
 
@@ -76,6 +78,15 @@ class Server_Impl_13 final : public Channel_Impl_13 {
             Handshake_Transitions transitions;
             std::optional<Session> resumed_session;
             std::optional<std::string> psk_identity;
+
+            // Set when a dummy ChangeCipherSpec record arrived before the first
+            // ClientHello in stateless TLS 1.3 operation. Such records belong
+            // to the middlebox compatibility flight of a client's second
+            // ClientHello that a brand-new server instance receives and must
+            // not be treated as an error (repeated records are tolerated).
+            // The flag retrospectively rejects a following legacy ClientHello
+            // or a ClientHello without the expected stateless cookie.
+            bool received_leading_ccs = false;
       };
 
       std::unique_ptr<Pending_Handshake> m_handshake;

@@ -11,11 +11,13 @@
 #include <botan/tls_messages_13.h>
 
 #include <botan/assert.h>
+#include <botan/hash.h>
 #include <botan/tls_alert.h>
 #include <botan/tls_callbacks.h>
 #include <botan/tls_exceptn.h>
 #include <botan/tls_extensions_13.h>
 #include <botan/tls_policy.h>
+#include <botan/internal/loadstor.h>
 #include <botan/internal/tls_handshake_layer_13.h>
 #include <botan/internal/tls_messages_internal.h>
 #include <botan/internal/tls_transcript_hash_13.h>
@@ -26,6 +28,45 @@
 #endif
 
 namespace Botan::TLS {
+
+namespace {
+
+/**
+ * RFC 9846 4.2.2 lists the extensions a client may add, remove or change
+ * between the initial and the updated Client Hello. Everything else must be
+ * byte-identical in both messages. This helper is shared by the CH1-vs-CH2
+ * validation and the stateless cookie fingerprint computation to keep the
+ * immutability rules in one place.
+ */
+std::set<Extension_Code> extensions_allowed_to_change(bool hrr_has_key_share) {
+   // RFC 9846 4.2.2
+   //    [...], the client MUST send the same ClientHello without
+   //    modification, except as follows:
+   //      * Removing the "early_data" extension [...]
+   //      * Including a "cookie" extension [...]
+   //      * Updating the "pre_shared_key" extension [...]
+   //      * [...] adding, removing, or changing [...] the "padding"
+   std::set<Extension_Code> result{
+      Extension_Code::PresharedKey,
+      Extension_Code::EarlyData,
+      Extension_Code::Cookie,
+      Extension_Code::Padding,
+   };
+
+   // RFC 9846 4.2.2
+   //    [...], the client MUST send the same ClientHello without modification,
+   //    except as follows:
+   //      * If a "key_share" extension was supplied in the
+   //        HelloRetryRequest, replacing the list of shares with a list
+   //        containing a single KeyShareEntry from the indicated group.
+   if(hrr_has_key_share) {
+      result.insert(Extension_Code::KeyShare);
+   }
+
+   return result;
+}
+
+}  // namespace
 
 Client_Hello_13::Client_Hello_13(std::unique_ptr<Client_Hello_Internal> data) : Client_Hello(std::move(data)) {
    const auto& exts = m_data->extensions();
@@ -474,33 +515,7 @@ void Client_Hello_13::validate_updates(const Client_Hello_13& new_ch, const Hell
 
    // Verify that extensions whose content must not change between the
    // initial and retried Client Hello have identical wire encodings.
-   const auto extensions_allowed_to_change = [&] {
-      // RFC 9846 4.2.2
-      //    [...], the client MUST send the same ClientHello without
-      //    modification, except as follows:
-      //      * Removing the "early_data" extension [...]
-      //      * Including a "cookie" extension [...]
-      //      * Updating the "pre_shared_key" extension [...]
-      //      * [...] adding, removing, or changing [...] the "padding"
-      std::set<Extension_Code> result{
-         Extension_Code::PresharedKey,
-         Extension_Code::EarlyData,
-         Extension_Code::Cookie,
-         Extension_Code::Padding,
-      };
-
-      // RFC 9846 4.2.2
-      //    [...], the client MUST send the same ClientHello without modification,
-      //    except as follows:
-      //      * If a "key_share" extension was supplied in the
-      //        HelloRetryRequest, replacing the list of shares with a list
-      //        containing a single KeyShareEntry from the indicated group.
-      if(hrr.extensions().has<Key_Share>()) {
-         result.insert(Extension_Code::KeyShare);
-      }
-
-      return result;
-   }();
+   const auto extensions_allowed_to_change_set = extensions_allowed_to_change(hrr.extensions().has<Key_Share>());
 
    // As quoted above, PSKs may only be removed. Their identities must
    // otherwise be retained in the same order.
@@ -511,7 +526,7 @@ void Client_Hello_13::validate_updates(const Client_Hello_13& new_ch, const Hell
    }
 
    for(const auto ext_type : oldexts) {
-      if(extensions_allowed_to_change.contains(ext_type)) {
+      if(extensions_allowed_to_change_set.contains(ext_type)) {
          continue;
       }
 
@@ -527,6 +542,59 @@ void Client_Hello_13::validate_updates(const Client_Hello_13& new_ch, const Hell
          throw TLS_Exception(Alert::IllegalParameter, "Extension content changed in updated Client Hello");
       }
    }
+}
+
+std::vector<uint8_t> Client_Hello_13::stateless_cookie_fingerprint(HashFunction& hash, bool hrr_has_key_share) const {
+   const auto update_length_prefixed = [&](std::span<const uint8_t> bytes) {
+      hash.update_be(static_cast<uint64_t>(bytes.size()));
+      hash.update(bytes);
+   };
+
+   // RFC 9846 4.2.2
+   //    The client will also send a ClientHello when the server has responded
+   //    to its ClientHello with a HelloRetryRequest. In that case, the client
+   //    MUST send the same ClientHello without modification, except as
+   //    follows: [...]
+   //
+   // The fingerprint covers all fields of the Client Hello that must not
+   // change between the initial and the updated Client Hello. Fields and
+   // extensions that may legitimately change are omitted here and are
+   // covered by the HelloRetryRequest itself.
+
+   update_length_prefixed(store_be(m_data->legacy_version().version_code()));
+   update_length_prefixed(m_data->session_id().get());
+   update_length_prefixed(m_data->random());
+
+   hash.update_be(static_cast<uint64_t>(m_data->ciphersuites().size()));
+   for(const uint16_t suite : m_data->ciphersuites()) {
+      hash.update_be(suite);
+   }
+
+   update_length_prefixed(m_data->comp_methods());
+
+   // The method `extension_types()` returns a std::set of extension codes,
+   // which is iterated in ascending order. This ensures that the extensions are
+   // hashed in a deterministic order.
+   const auto mutable_extensions = extensions_allowed_to_change(hrr_has_key_share);
+   for(const auto ext_type : m_data->extensions().extension_types()) {
+      if(mutable_extensions.contains(ext_type)) {
+         continue;
+      }
+
+      hash.update_be(to_underlying(ext_type));
+
+      if(auto raw_bytes = m_data->extensions().extension_raw_bytes(ext_type)) {
+         update_length_prefixed(raw_bytes.value());
+      } else {
+         // The extension was added programmatically and hence has no raw
+         // wire representation. Fall back to its serialization.
+         const auto* ext = m_data->extensions().get(ext_type);
+         BOTAN_ASSERT_NONNULL(ext);
+         update_length_prefixed(ext->serialize(Connection_Side::Client));
+      }
+   }
+
+   return hash.final_stdvec();
 }
 
 void Client_Hello_13::calculate_psk_binders(Transcript_Hash_State transcript_hash) {

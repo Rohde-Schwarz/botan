@@ -11,6 +11,8 @@
 */
 
 #include "tests.h"
+#include <algorithm>
+#include <array>
 #include <chrono>
 #include <memory>
 #include <vector>
@@ -28,6 +30,7 @@
    #include <botan/tls_handshake_msg.h>
 
    #if defined(BOTAN_HAS_TLS_13)
+      #include <botan/tls_extensions_13.h>
       #include <botan/tls_messages_13.h>
    #endif
    #include <botan/tls_policy.h>
@@ -35,6 +38,7 @@
    #include <botan/tls_session_manager_memory.h>
    #include <botan/tls_session_manager_noop.h>
    #include <botan/internal/fmt.h>
+   #include <botan/internal/scoped_cleanup.h>
    #include <botan/internal/stl_util.h>
    #include <botan/internal/tls_reader.h>
 
@@ -149,8 +153,19 @@ class Credentials_Manager_Test final : public Botan::Credentials_Manager {
       }
 
       Botan::secure_vector<uint8_t> cookie_secret() override {
-         return Botan::hex_decode_locked("4AEA5EAD279CADEB537A594DA0E9DE3A");
+         if(m_cookie_secret.empty()) {
+            return Botan::hex_decode_locked("4AEA5EAD279CADEB537A594DA0E9DE3A");
+         }
+         return m_cookie_secret;
       }
+
+      /**
+       * Rotate the cookie secret, e.g. to simulate a redeployment that
+       * invalidates previously issued stateless cookies.
+       */
+      void set_cookie_secret(std::string_view hex_secret) { m_cookie_secret = Botan::hex_decode_locked(hex_secret); }
+
+      void reset_cookie_secret() { m_cookie_secret.clear(); }
 
       std::vector<Botan::TLS::ExternalPSK> find_preshared_keys(
          std::string_view host,
@@ -202,6 +217,7 @@ class Credentials_Manager_Test final : public Botan::Credentials_Manager {
       std::vector<Botan::X509_DN> m_acceptable_cas;
       std::vector<std::string> m_last_client_cert_key_types;
       size_t m_last_client_cert_sig_scheme_count = 0;
+      Botan::secure_vector<uint8_t> m_cookie_secret;
 };
 
 std::shared_ptr<Credentials_Manager_Test> create_creds(Botan::RandomNumberGenerator& rng,
@@ -2970,6 +2986,218 @@ class TLS_Unit_Tests final : public Test {
 
          results.push_back(half_closed_result);
       }
+
+      class Stateless_Cookie_Callbacks final : public Botan::TLS::Callbacks {
+         public:
+            explicit Stateless_Cookie_Callbacks(std::vector<uint8_t>& outbound, bool abandon_server = true) :
+                  m_outbound(outbound), m_abandon_server(abandon_server) {}
+
+            void tls_emit_data(std::span<const uint8_t> bits) override {
+               m_outbound.insert(m_outbound.end(), bits.begin(), bits.end());
+            }
+
+            void tls_record_received(uint64_t /*seq*/, std::span<const uint8_t> bits) override {
+               m_received.insert(m_received.end(), bits.begin(), bits.end());
+            }
+
+            void tls_alert(Botan::TLS::Alert alert) override { m_alerts.push_back(alert); }
+
+            void tls_session_established(const Botan::TLS::Session_Summary& /*session*/) override {
+               m_established = true;
+            }
+
+            void tls_examine_extensions(const Botan::TLS::Extensions& extensions,
+                                        Botan::TLS::Connection_Side side,
+                                        Botan::TLS::Handshake_Type message_type) override {
+               if(side == Botan::TLS::Connection_Side::Server &&
+                  message_type == Botan::TLS::Handshake_Type::HelloRetryRequest) {
+                  m_hrr_had_cookie = extensions.has<Botan::TLS::Cookie>();
+                  m_hrr_had_key_share = extensions.has<Botan::TLS::Key_Share>();
+               }
+            }
+
+            bool tls_stateless_hello_retry_request_emitted() override {
+               ++m_stateless_hrrs;
+               return m_abandon_server;
+            }
+
+            size_t stateless_hrrs() const { return m_stateless_hrrs; }
+
+            bool established() const { return m_established; }
+
+            bool hrr_had_cookie() const { return m_hrr_had_cookie; }
+
+            bool hrr_had_key_share() const { return m_hrr_had_key_share; }
+
+            const std::vector<uint8_t>& received() const { return m_received; }
+
+            const std::vector<Botan::TLS::Alert>& alerts() const { return m_alerts; }
+
+         private:
+            std::vector<uint8_t>& m_outbound;
+            const bool m_abandon_server;
+            size_t m_stateless_hrrs = 0;
+            bool m_established = false;
+            bool m_hrr_had_cookie = false;
+            bool m_hrr_had_key_share = false;
+            std::vector<uint8_t> m_received;
+            std::vector<Botan::TLS::Alert> m_alerts;
+      };
+
+      void test_tls13_stateless_cookie_exchange(std::vector<Test::Result>& results,
+                                                const std::shared_ptr<Credentials_Manager_Test>& creds,
+                                                const std::shared_ptr<Botan::RandomNumberGenerator>& rng) {
+         struct Cookie_Test_Case {
+               std::string name;
+               bool client_offers_key_share = true;
+               bool abandon_server = true;
+               bool middlebox_compatibility_mode = true;
+               bool repeated_leading_ccs = false;
+               bool rotated_cookie_secret = false;
+         };
+
+         // The default key share offering makes the HRR cookie-only regardless
+         // of the PQ groups available in this build; "none" forces an HRR that
+         // also requests a key share.
+         const std::vector<Cookie_Test_Case> cases = {
+            {.name = "cookie-only HRR with fresh-server restoration", .repeated_leading_ccs = true},
+            {.name = "cookie and key_share HRR without middlebox mode",
+             .client_offers_key_share = false,
+             .middlebox_compatibility_mode = false},
+            {.name = "cookie-only HRR with stateful continuation", .abandon_server = false},
+            {.name = "rotated cookie secret fails restoration", .rotated_cookie_secret = true},
+         };
+
+         // The fixed wire representation of a dummy ChangeCipherSpec record
+         constexpr std::array<uint8_t, 6> dummy_ccs_record{0x14, 0x03, 0x03, 0x00, 0x01, 0x01};
+
+         const auto deliver = [](std::vector<uint8_t>& from, Botan::TLS::Channel& peer) {
+            std::vector<uint8_t> input;
+            std::swap(input, from);
+            peer.received_data(input);
+         };
+
+         for(const auto& tc : cases) {
+            Test::Result result(tc.name);
+
+            try {
+               std::vector<uint8_t> c2s;
+               std::vector<uint8_t> s2c;
+               const auto client_cb = std::make_shared<Stateless_Cookie_Callbacks>(c2s);
+               const auto server_cb = std::make_shared<Stateless_Cookie_Callbacks>(s2c, tc.abandon_server);
+
+               const auto client_policy = std::make_shared<Test_Policy>();
+               if(!tc.client_offers_key_share) {
+                  client_policy->set("key_exchange_groups_to_offer", "none");
+               }
+               const auto server_policy = std::make_shared<Test_Policy>();
+               server_policy->set("server_require_cookie_exchange", "true");
+
+               const std::string middlebox_mode = tc.middlebox_compatibility_mode ? "true" : "false";
+               client_policy->set("tls_13_middlebox_compatibility_mode", middlebox_mode);
+               server_policy->set("tls_13_middlebox_compatibility_mode", middlebox_mode);
+
+               const auto session_manager = std::make_shared<Botan::TLS::Session_Manager_Noop>();
+
+               const auto make_server = [&] {
+                  return std::make_unique<Botan::TLS::Server>(server_cb, session_manager, creds, server_policy, rng);
+               };
+               auto server = make_server();
+               Botan::TLS::Client client(client_cb,
+                                         session_manager,
+                                         creds,
+                                         client_policy,
+                                         rng,
+                                         Botan::TLS::Server_Information("server.example.com"),
+                                         Botan::TLS::Protocol_Version::TLS_V13);
+
+               deliver(c2s, *server);
+               result.test_sz_eq("server emitted a stateless HelloRetryRequest", server_cb->stateless_hrrs(), 1);
+               result.test_bool_eq("first server abandoned itself", server->is_closed(), tc.abandon_server);
+               result.test_is_false("first server is not active", server->is_active());
+
+               // The client's second flight: [dummy CCS] ClientHello2
+               deliver(s2c, client);
+               result.test_is_true("no alert was sent to the client", client_cb->alerts().empty());
+               result.test_is_true("HelloRetryRequest carried a cookie", client_cb->hrr_had_cookie());
+               result.test_bool_eq("HelloRetryRequest key share as expected",
+                                   client_cb->hrr_had_key_share(),
+                                   !tc.client_offers_key_share);
+
+               const bool starts_with_dummy_ccs =
+                  c2s.size() >= dummy_ccs_record.size() &&
+                  std::equal(dummy_ccs_record.begin(), dummy_ccs_record.end(), c2s.begin());
+               result.test_bool_eq(
+                  "client flight starts with a dummy CCS", starts_with_dummy_ccs, tc.middlebox_compatibility_mode);
+
+               if(tc.repeated_leading_ccs) {
+                  // RFC 9846 4.3.2: a stateless server must ignore each dummy CCS
+                  // before the second ClientHello, not just the first one.
+                  c2s.insert(c2s.begin(), dummy_ccs_record.begin(), dummy_ccs_record.end());
+               }
+
+               // A fresh server instance takes over, unless the callback kept the first one alive.
+               if(tc.abandon_server) {
+                  server = make_server();
+               }
+
+               if(tc.rotated_cookie_secret) {
+                  // The rotated secret breaks restoration; the guard restores the
+                  // original secret even if the test aborts.
+                  const auto reset_secret = Botan::scoped_cleanup([&] { creds->reset_cookie_secret(); });
+                  creds->set_cookie_secret("00112233445566778899AABBCCDDEEFF");
+
+                  result.test_throws<Botan::TLS::TLS_Exception>("restoration fails with the rotated cookie secret",
+                                                                [&] { server->received_data(c2s); });
+                  result.test_is_true("fresh server is closed", server->is_closed());
+                  result.test_is_false("fresh server is not active", server->is_active());
+
+                  deliver(s2c, client);
+                  const auto& alerts = client_cb->alerts();
+                  result.test_sz_eq("client received a single fatal alert", alerts.size(), 1);
+                  if(alerts.size() == 1) {
+                     result.test_is_true("client alert is fatal", alerts[0].is_fatal());
+                     result.test_is_true("client alert is illegal_parameter",
+                                         alerts[0].type() == Botan::TLS::Alert::IllegalParameter);
+                  }
+                  result.test_is_true("client is closed", client.is_closed());
+               } else {
+                  const auto pump = [&] {
+                     while(!c2s.empty() || !s2c.empty()) {
+                        if(!c2s.empty()) {
+                           deliver(c2s, *server);
+                        }
+                        if(!s2c.empty()) {
+                           deliver(s2c, client);
+                        }
+                     }
+                  };
+                  pump();
+
+                  result.test_is_true("client handshake complete", client.is_handshake_complete());
+                  result.test_is_true("server handshake complete", server->is_handshake_complete());
+                  result.test_is_true("client established the session", client_cb->established());
+                  result.test_is_true("server established the session", server_cb->established());
+
+                  const std::vector<uint8_t> client_msg{'f', 'o', 'o'};
+                  const std::vector<uint8_t> server_msg{'b', 'a', 'r'};
+                  client.send(client_msg.data(), client_msg.size());
+                  server->send(server_msg.data(), server_msg.size());
+                  pump();
+                  result.test_bin_eq("client received server data", client_cb->received(), server_msg);
+                  result.test_bin_eq("server received client data", server_cb->received(), client_msg);
+
+                  client.close();
+                  pump();
+                  result.test_is_true("client and server are closed", client.is_closed() && server->is_closed());
+               }
+            } catch(const std::exception& e) {
+               result.test_failure("cookie exchange", e.what());
+            }
+
+            results.push_back(std::move(result));
+         }
+      }
    #endif
 
    public:
@@ -3220,6 +3448,7 @@ class TLS_Unit_Tests final : public Test {
 
    #if defined(BOTAN_HAS_TLS_13)
          test_tls13_automatic_key_updates(results, creds, rng);
+         test_tls13_stateless_cookie_exchange(results, creds, rng);
    #endif
 
          // Too many consecutive warning alerts close the connection

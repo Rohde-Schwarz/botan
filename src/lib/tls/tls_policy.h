@@ -1080,8 +1080,7 @@ class BOTAN_PUBLIC_API(2, 0) Text_Policy : public Policy {
 
       bool server_require_cookie_exchange(TLS_Flavor flavor) const override;
 
-      std::optional<std::chrono::seconds> cookie_lifetime() const override;
-
+      // Inherit Policy::cookie_lifetime() so legacy overrides of this hook still apply.
       BOTAN_DEPRECATED("Use cookie_lifetime") std::optional<std::chrono::seconds> dtls_cookie_lifetime() const override;
 
       std::optional<size_t> downgrade_transcript_buffer_limit() const override;

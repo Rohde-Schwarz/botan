@@ -220,7 +220,7 @@ bool Text_Policy::server_require_cookie_exchange(TLS_Flavor flavor) const {
    return get_bool("server_require_cookie_exchange", Policy::server_require_cookie_exchange(flavor));
 }
 
-std::optional<std::chrono::seconds> Text_Policy::cookie_lifetime() const {
+std::optional<std::chrono::seconds> Text_Policy::dtls_cookie_lifetime() const {
    std::string v = get_str("cookie_lifetime");
 
    if(v.empty()) {
@@ -229,9 +229,7 @@ std::optional<std::chrono::seconds> Text_Policy::cookie_lifetime() const {
    }
 
    if(v.empty()) {
-      // Call Policy::dtls_cookie_lifetime() directly instead of
-      // Policy::cookie_lifetime() to avoid recursing into
-      // Text_Policy::dtls_cookie_lifetime().
+      // Policy::cookie_lifetime() would dispatch back to this override.
       return Policy::dtls_cookie_lifetime();
    }
 
@@ -240,10 +238,6 @@ std::optional<std::chrono::seconds> Text_Policy::cookie_lifetime() const {
    }
 
    return std::chrono::seconds(to_u32bit(v));
-}
-
-std::optional<std::chrono::seconds> Text_Policy::dtls_cookie_lifetime() const {
-   return cookie_lifetime();
 }
 
 std::optional<size_t> Text_Policy::dtls_maximum_hello_verify_requests() const {

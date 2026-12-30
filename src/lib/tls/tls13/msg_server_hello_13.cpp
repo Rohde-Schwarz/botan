@@ -18,6 +18,7 @@
 #include <botan/tls_policy.h>
 #include <botan/internal/loadstor.h>
 #include <botan/internal/stl_util.h>
+#include <botan/internal/tls_cookie_13.h>
 #include <botan/internal/tls_messages_internal.h>
 #include <botan/internal/tls_transcript_hash_13.h>
 
@@ -83,7 +84,10 @@ Server_Hello_13::Negotiated_Cipher_Parameters Server_Hello_13::negotiate_cipher_
    //    supply "key_share" values [...].
    //
    // Note: We currently do not support PSK without (EC)DHE, hence, we expect
-   //       those extensions to be available.
+   //       those extensions to be available. Server_Impl_13 rejects PSK-only
+   //       ClientHellos before we get here. The graceful check below also
+   //       protects callers that negotiate parameters for unauthenticated
+   //       input (e.g., a future DTLS 1.3 epoch-0 restart handshake).
    if(!exts.has<Supported_Groups>() || !exts.has<Key_Share>()) {
       throw TLS_Exception(Alert::MissingExtension, "PSK-only key exchange is not supported");
    }
@@ -163,15 +167,16 @@ std::variant<Hello_Retry_Request, Server_Hello_13> Server_Hello_13::create(const
    //    mechanism forces the attacker/client to be able to receive the cookie,
    //    which makes DoS attacks with spoofed IP addresses difficult.
    //
-   // Hence, we enforce HelloRetryRequest if we're running DTLS and DoS
-   // protection is required by the policy (the default). For stream-based
-   // TLS 1.3, the policy may opt in to stateless HelloRetryRequests, which
-   // then carry the cookie that lets the server resume the handshake
-   // statelessly.
-   const bool hrr_for_cookie = policy.server_require_cookie_exchange(flavor);
+   // Hence, we enforce HelloRetryRequest with a cookie if we're running DTLS
+   // and DoS protection is required by the policy (the default in for DTLS for
+   // policy.server_require_cookie_exchange()). For stream-based TLS 1.3, the
+   // policy may opt in to stateless HelloRetryRequests, which then carry the
+   // cookie that lets the server resume the handshake statelessly.
 
-   if(params.hello_retry_request_allowed && (hrr_for_cookie || params.hello_retry_request_needed)) {
-      return Hello_Retry_Request(ch, params, transcript_hash.current(), policy, credentials_mgr, cb, flavor);
+   if(params.hello_retry_request_allowed && policy.server_require_cookie_exchange(flavor)) {
+      return Hello_Retry_Request::create_stateless(ch, params, transcript_hash.current(), credentials_mgr, cb, flavor);
+   } else if(params.hello_retry_request_needed) {
+      return Hello_Retry_Request(ch, params, transcript_hash.current(), cb, flavor);
    } else {
       return Server_Hello_13(ch, params, session_mgr, credentials_mgr, rng, cb, policy, flavor);
    }
@@ -441,6 +446,7 @@ Hello_Retry_Request::Hello_Retry_Request(TLS_Flavor flavor,
                                          const Session_ID& session_id,
                                          uint16_t ciphersuite,
                                          std::optional<Named_Group> requested_key_share_group,
+                                         std::optional<std::vector<uint8_t>> stateless_cookie,
                                          Transcript_Hash initial_client_hello_hash) :
       Server_Hello_13(std::make_unique<Server_Hello_Internal>(
                          flavor.legacy_version(),
@@ -473,55 +479,34 @@ Hello_Retry_Request::Hello_Retry_Request(TLS_Flavor flavor,
       //    ClientHello pair.
       m_data->extensions().add(new Key_Share(*requested_key_share_group));
    }
+
+   if(stateless_cookie.has_value()) {
+      // RFC 9147 5.1
+      //    In order to counter [some DoS attacks], DTLS borrows the stateless
+      //    cookie technique used by Photuris and IKE. [...] DTLS 1.3 reuses the
+      //    HelloRetryRequest message and conveys the cookie to the client via an
+      //    extension.
+      //
+      // TLS 1.3 servers may protect themselves against denial of service attacks
+      // with the very same stateless cookie exchange piggybacked on the
+      // HelloRetryRequest. The cookie allows the server to verify the client's
+      // second ClientHello without keeping any per-handshake state.
+      m_data->extensions().add(new Cookie(std::move(*stateless_cookie)));
+   }
    // NOLINTEND(*-owning-memory)
 }
 
 Hello_Retry_Request::Hello_Retry_Request(const Client_Hello_13& ch,
                                          const Negotiated_Cipher_Parameters& params,
                                          Transcript_Hash initial_client_hello_hash,
-                                         const Policy& policy,
-                                         Credentials_Manager& credentials_manager,
                                          Callbacks& cb,
                                          TLS_Flavor flavor) :
-      Hello_Retry_Request(
-         flavor,
-         ch.session_id(),
-         params.ciphersuite.ciphersuite_code(),
-         params.hello_retry_request_needed ? std::optional<Named_Group>(params.key_exchange_group) : std::nullopt,
-         std::move(initial_client_hello_hash)) {
-   // RFC 9846 4.2.4
-   //    A HelloRetryRequest MUST NOT contain any extensions that were not first
-   //    offered by the client in its ClientHello, with the exception of
-   //    optionally the "cookie" [...] extension.
-   //
-   // RFC 9147 5.1
-   //    In order to counter [some DoS attacks], DTLS borrows the stateless
-   //    cookie technique used by Photuris and IKE. [...] DTLS 1.3 reuses the
-   //    HelloRetryRequest message and conveys the cookie to the client via an
-   //    extension.
-   if(flavor.is_datagram() && policy.server_require_cookie_exchange(flavor)) {
-      const std::string client_identity = cb.tls_peer_network_identity();
-      if(client_identity.empty()) {
-         // RFC 9147 Section 11
-         //    Some key properties required of the cookie for the cookie-exchange
-         //    mechanism to be functional [...]:
-         //     - The cookie MUST depend on the client's address.
-         //
-         // Without an application-supplied identity the cookie is reusable from
-         // any source address, defeating the whole point of the cookie exchange.
-         //
-         // TODO(Botan4): Remove the version hint about the breaking change.
-         throw Invalid_State(
-            "Since Botan 3.13 DTLS server requires tls_peer_network_identity() return a non-empty value");
-      }
-
-      // NOLINTNEXTLINE(*-owning-memory)
-      m_data->extensions().add(new Cookie(calculate_cookie(ch.cookie_input_data(),
-                                                           client_identity,
-                                                           credentials_manager.cookie_secret(),
-                                                           cb.tls_current_timestamp())));
-   }
-
+      Hello_Retry_Request(flavor,
+                          ch.session_id(),
+                          params.ciphersuite.ciphersuite_code(),
+                          params.key_exchange_group,
+                          std::nullopt,
+                          std::move(initial_client_hello_hash)) {
    cb.tls_modify_extensions(m_data->extensions(), Connection_Side::Server, type());
 
    // Note: This error condition could also indicate some other internal
@@ -531,6 +516,81 @@ Hello_Retry_Request::Hello_Retry_Request(const Client_Hello_13& ch,
          Alert::InternalError,
          "Application tls_modify_extensions callback removed Key_Share or Cookie from the HelloRetryRequest");
    }
+}
+
+Hello_Retry_Request Hello_Retry_Request::create_stateless(const Client_Hello_13& ch,
+                                                          const Negotiated_Cipher_Parameters& params,
+                                                          Transcript_Hash initial_client_hello_hash,
+                                                          Credentials_Manager& credentials_manager,
+                                                          Callbacks& cb,
+                                                          TLS_Flavor flavor,
+                                                          std::span<const uint8_t> association) {
+   const std::string client_identity = cb.tls_peer_network_identity();
+   if(flavor.is_datagram() && client_identity.empty()) {
+      // RFC 9147 Section 11
+      //    Some key properties required of the cookie for the cookie-exchange
+      //    mechanism to be functional [...]:
+      //     - The cookie MUST depend on the client's address.
+      //
+      // Without an application-supplied identity the cookie is reusable from
+      // any source address, defeating the whole point of the cookie exchange.
+      //
+      // TODO(Botan4): Remove the version hint about the breaking change.
+      throw Invalid_State("Since Botan 3.13 DTLS server requires tls_peer_network_identity() return a non-empty value");
+   }
+
+   // For stream TLS the network identity is optional; a cookie that is not
+   // bound to any identity is still bound to the ClientHello's immutable
+   // content and the cookie secret.
+   const auto& secret = credentials_manager.cookie_secret();
+   if(secret.empty()) {
+      throw Invalid_State(
+         "A server with a stateless HelloRetryRequest cookie exchange requires a non-empty cookie secret. "
+         "Either override Credentials_Manager::cookie_secret() or disable the cookie exchange using "
+         "TLS::Policy::server_require_cookie_exchange(), if you understand the security implications "
+         "of doing so.");
+   }
+
+   const auto maybe_key_exchange_group = [&]() -> std::optional<Named_Group> {
+      if(!params.hello_retry_request_needed) {
+         return std::nullopt;
+      } else {
+         return params.key_exchange_group;
+      }
+   }();
+
+   auto cookie = Stateless_Hello_Retry_Cookie::create(ch,
+                                                      params.ciphersuite.ciphersuite_code(),
+                                                      maybe_key_exchange_group,
+                                                      initial_client_hello_hash,
+                                                      client_identity,
+                                                      secret,
+                                                      cb.tls_current_timestamp(),
+                                                      flavor,
+                                                      association);
+
+   // Note: Callbacks::tls_modify_extensions() is deliberately not invoked
+   //       here. Custom HelloRetryRequest extensions are unsupported in
+   //       stateless mode because the second ClientHello is verified against
+   //       a reconstruction of this message (see reconstruct()).
+   return Hello_Retry_Request(flavor,
+                              ch.session_id(),
+                              params.ciphersuite.ciphersuite_code(),
+                              maybe_key_exchange_group,
+                              std::move(cookie),
+                              std::move(initial_client_hello_hash));
+}
+
+Hello_Retry_Request Hello_Retry_Request::reconstruct(const Stateless_Hello_Retry_Cookie& cookie,
+                                                     const Session_ID& session_id) {
+   // Reconstruct the HelloRetryRequest exactly as the original server instance
+   // had sent it.
+   return Hello_Retry_Request(cookie.flavor(),
+                              session_id,
+                              cookie.ciphersuite(),
+                              cookie.key_share_group(),
+                              cookie.raw_cookie(),
+                              cookie.initial_client_hello_hash());
 }
 
 }  // namespace Botan::TLS

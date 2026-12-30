@@ -187,6 +187,20 @@ void Transcript_Hash_State::respawn_after_hello_retry_request(
    update(TLS_Handshake_Layer::prepare_header(hello_retry_request.wire_type(), serialized_hrr.size()), serialized_hrr);
 }
 
+void Transcript_Hash_State::respawn_after_stateless_hello_retry_request(
+   const Hello_Retry_Request& hello_retry_request) {
+   BOTAN_STATE_CHECK(m_hash == nullptr);
+   BOTAN_STATE_CHECK(m_unprocessed_transcript.size() == 1);  // the received second Client Hello
+   BOTAN_ASSERT(hello_retry_request.initial_client_hello_hash().has_value(),
+                "The stateless HelloRetryRequest flow always carries the initial ClientHello hash in the cookie");
+
+   const auto second_client_hello = std::move(m_unprocessed_transcript.front());
+   m_unprocessed_transcript.clear();
+
+   respawn_after_hello_retry_request(hello_retry_request);
+   update(second_client_hello.first, second_client_hello.second);
+}
+
 const Transcript_Hash& Transcript_Hash_State::current() const {
    BOTAN_STATE_CHECK(!m_current.empty());
    return m_current;
